@@ -1,7 +1,6 @@
 """Compare co-registered STL variants in the same source-fitted crease regions."""
 
 import argparse
-import hashlib
 import json
 from pathlib import Path
 
@@ -38,11 +37,6 @@ def read_regions(settings, filename):
         if axes.shape != (3, 3) or not np.allclose(axes @ axes.T, np.eye(3), atol=1e-6):
             raise ValueError(f"Non-orthonormal axes for {name}")
     return data
-
-
-def fingerprint(path):
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def local_faces(vertices, faces, specs):
@@ -99,7 +93,7 @@ def compare(original, variants, settings, output):
     curves = [[] for _ in specs]
     models, original_widths = {}, {}
     for i, (label, path) in enumerate([("Original", original), *variants]):
-        digest = fingerprint(path)
+        digest = mesh.file_sha256(path)
         if i == 0:
             original_digest = digest
         vertices, faces, declared = mesh.read_stl(path)

@@ -1,15 +1,18 @@
 """Feature-aware reconstruction of triangulated STL scans."""
 
 import argparse
+from contextlib import contextmanager
 import csv
 import ctypes
 import hashlib
+from itertools import chain
 import json
 from pathlib import Path
 import re
 import shutil
 import struct
 import sys
+import tempfile
 import time
 
 import numpy as np
@@ -56,18 +59,40 @@ def read_stl(path):
     return points[first], inverse.reshape(-1, 3).astype(np.int32), declared
 
 
-def write_stl(path, vertices, faces):
-    temporary = path.with_suffix(".stl.tmp")
-    with temporary.open("wb") as stream:
-        stream.write(b"Scan reconstruction".ljust(80, b"\0"))
-        stream.write(struct.pack("<I", len(faces)))
-        for start in range(0, len(faces), 160_000):
-            points = vertices[faces[start:start + 160_000]]
-            records = np.zeros(len(points), dtype=STL)
-            records["p"] = points
-            records["n"] = unit(np.cross(points[:, 1] - points[:, 0], points[:, 2] - points[:, 0]))
-            records.tofile(stream)
-    temporary.replace(path)
+@contextmanager
+def staged_output(path):
+    """Replace a result only after its writer and any round-trip checks succeed."""
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + ".", suffix=".tmp", delete=False) as stream:
+        temporary = Path(stream.name)
+    try:
+        yield temporary
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def file_sha256(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def write_stl(path, vertices, faces, *, expected_topology=None, checksum=False):
+    with staged_output(path) as temporary:
+        with temporary.open("wb") as stream:
+            stream.write(b"Scan reconstruction".ljust(80, b"\0"))
+            stream.write(struct.pack("<I", len(faces)))
+            for start in range(0, len(faces), 160_000):
+                points = vertices[faces[start:start + 160_000]]
+                records = np.zeros(len(points), dtype=STL)
+                records["p"] = points
+                records["n"] = unit(np.cross(points[:, 1] - points[:, 0], points[:, 2] - points[:, 0]))
+                records.tofile(stream)
+        if expected_topology is not None:
+            reloaded, triangles, _ = read_stl(temporary)
+            if len(reloaded) != len(vertices) or Topology(triangles, len(reloaded)).stats() != expected_topology:
+                raise ValueError("STL topology changed during export")
+        if checksum:
+            return file_sha256(temporary)
 
 
 def geometry(vertices, faces):
@@ -279,21 +304,26 @@ def axis_candidates(v, normal, broad, rings, degree, h):
 def trace_flank(v, rings, origins, axis, distance):
     current = origins.copy()
     origin = v[origins]
+    active = np.arange(len(current))
     for _ in range(11):
-        candidates = rings[current]
-        step = v[candidates] - v[current, None]
-        advance = dot(step, axis[:, None])
-        d = v[candidates] - origin[:, None]
-        along = dot(d, axis[:, None])
-        side = norm(d - along[..., None] * axis[:, None])
-        cost = np.abs(distance[:, None] - along) + 0.85 * side
-        cost[advance <= 0.03 * distance[:, None]] = np.inf
+        location = current[active]
+        direction, target, start = axis[active], distance[active], origin[active]
+        candidates = rings[location]
+        step = v[candidates] - v[location, None]
+        advance = dot(step, direction[:, None])
+        d = v[candidates] - start[:, None]
+        along = dot(d, direction[:, None])
+        side = norm(d - along[..., None] * direction[:, None])
+        cost = np.abs(target[:, None] - along) + 0.85 * side
+        cost[advance <= 0.03 * target[:, None]] = np.inf
         choice = cost.argmin(axis=1)
-        row = np.arange(len(current))
-        move = (cost[row, choice] < distance * 0.95) & (dot(v[current] - origin, axis) < distance * 0.88)
+        row = np.arange(len(active))
+        move = (cost[row, choice] < target * 0.95) & (dot(v[location] - start, direction) < target * 0.88)
         if not move.any():
             break
-        current[move] = candidates[row[move], choice[move]]
+        # A stopped walk would see the same neighbors and cost next iteration.
+        active = active[move]
+        current[active] = candidates[row[move], choice[move]]
     return current
 
 
@@ -613,7 +643,9 @@ def intersections(v, f, h):
             ids = ids[keys[ids] == keys[ids + gap]]
             a, b = face[ids], face[ids + gap]
             common = (np.maximum(start[a], start[b]) + 1) @ stride
-            keep = (common == keys[ids]) & np.all((low[a] <= high[b] + eps) & (low[b] <= high[a] + eps), axis=1)
+            first = (common == keys[ids])
+            a, b = a[first], b[first]
+            keep = np.all((low[a] <= high[b] + eps) & (low[b] <= high[a] + eps), axis=1)
             a, b = a[keep], b[keep]
             distinct = ~np.any(f[a, :, None] == f[b, None, :], axis=(1, 2))
             a, b = a[distinct], b[distinct]
@@ -702,8 +734,12 @@ def benchmark(report):
 
 
 def basis(direction):
-    forward = unit(np.asarray(direction, np.float32))
-    right = unit(np.cross(np.array([0, 0, 1], np.float32), forward))
+    direction = np.asarray(direction, np.float32)
+    if direction.shape != (3,) or not np.isfinite(direction).all() or norm(direction) == 0:
+        raise ValueError("Camera direction must be a finite nonzero 3-vector")
+    forward = unit(direction)
+    up = [0, 1, 0] if abs(forward[2]) > 1 - 1e-7 else [0, 0, 1]
+    right = unit(np.cross(np.array(up, np.float32), forward))
     return np.column_stack((right, np.cross(forward, right), forward))
 
 
@@ -808,15 +844,14 @@ def default_cameras(v):
             for name, direction in [("+X", [1, 0, 0]), ("-X", [-1, 0, 0]), ("+Y", [0, 1, 0]), ("-Y", [0, -1, 0])]]
 
 
-def write_csv(path, rows):
+def write_csv(path, rows, *, fields=()):
     path.parent.mkdir(parents=True, exist_ok=True)
-    fields = list(dict.fromkeys(key for row in rows for key in row))
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    with temporary.open("w", encoding="utf-8-sig", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=fields)
-        writer.writeheader()
-        writer.writerows(rows)
-    temporary.replace(path)
+    fields = list(dict.fromkeys(chain(fields, chain.from_iterable(rows))))
+    with staged_output(path) as temporary:
+        with temporary.open("w", encoding="utf-8-sig", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=fields)
+            writer.writeheader()
+            writer.writerows(rows)
 
 
 def process(path, args, settings):
