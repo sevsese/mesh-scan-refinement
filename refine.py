@@ -417,11 +417,11 @@ def main():
         cli.error("Use a separate output directory")
     start = perf_counter()
     config = json.loads(args.settings.read_text(encoding="utf-8"))[args.input.name]
+    baseline_settings = json.loads(args.baseline_settings.read_text(encoding="utf-8"))[args.input.name]
     if args.align_existing:
         align_existing(args.input, args.align_existing, args.output,
                        {**config, "protect": baseline_settings.get("protect", {})})
         return
-    baseline_settings = json.loads(args.baseline_settings.read_text(encoding="utf-8"))[args.input.name]
     args.output.mkdir(parents=True, exist_ok=True)
     source, f_original, _ = mesh.read_stl(args.input)
     topology = mesh.Topology(f_original, len(source))
