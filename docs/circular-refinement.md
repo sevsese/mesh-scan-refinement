@@ -7,9 +7,14 @@
 ```powershell
 python benchmark_ring.py --output results/ring-example
 python refine.py --input results/ring-example/ring.stl --settings results/ring-example/refine_settings.json --baseline-settings results/ring-example/settings.json --output results/ring-refined
+python refine.py --input results/ring-example/ring.stl --settings results/ring-example/refine_settings.json --baseline-settings results/ring-example/settings.json --align-existing results/ring-refined/ring_C.stl --output results/ring-aligned
 ```
 
 Файл `ring_C.stl` содержит восстановленную модель. В `circular_creases.csv` записаны результат принятия, оценка радиуса и высоты, число опорных граней, остатки подгонки и расстояние до окружности до и после коррекции. Самостоятельно проверить точность относительно CAD можно командой `python hybrid_scan.py --benchmark`. Строка `Marked circle` в `ring_reconstruction.csv` получена после чтения результата штатного экспорта C.
+
+На последнем шаге создаётся `ring_D.stl`. Грани, которые пересекают расчётную окружность, получают общие вершины вдоль кромки. Координаты вершин C сохраняются. Число вставок и расстояние до окружности по секторам приведены в `alignment.csv`. [Проверка D на наклонном ободе](local-refinement.md#выравнивание-круговой-кромки-в-d)
+
+В GitHub Actions артефакт `ring-example` содержит исходный синтетический STL, обе настройки, варианты C и D и отчёты. Перед упаковкой CI открывает оба экспорта с помощью CGAL и проверяет замкнутость и пересечения.
 
 ## Разметить другую деталь
 

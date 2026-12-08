@@ -139,7 +139,7 @@ class OutsideLipTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "full circular lip"):
             fitted.error_by_sector(v[covered])
 
-    def test_alignment_improves_oblique_mesh_sections_with_offset_sampling(self):
+    def test_uncapped_alignment_on_inverted_source_improves_offset_rim_sections(self):
         source, faces, rim, _ = stepped_cylinder(stagger=True)
         top = mesh.Topology(faces, len(source))
         spec = specification()
@@ -149,7 +149,8 @@ class OutsideLipTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
             scan = root / "scan.stl"
-            mesh.write_stl(scan, source, faces)
+            # C fixes inverted winding. D must fit its support on the same outward normals.
+            mesh.write_stl(scan, source, faces[:, ::-1])
             settings, baseline = root / "regions.json", root / "baseline.json"
             settings.write_text(json.dumps({scan.name: {"circular_creases": [spec]}}), encoding="utf-8")
             baseline.write_text(json.dumps({scan.name: {"preserve_rounding": {"patch": box}}}), encoding="utf-8")

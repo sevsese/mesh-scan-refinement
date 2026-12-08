@@ -555,7 +555,11 @@ def scan(path, args, weights, config):
     start = perf_counter()
     source_digest = mesh.file_sha256(path)
     original, source_faces, _ = mesh.read_stl(path)
-    v, faces, top, h, volume = refine.prepare_hybrid_source(original, source_faces)
+    max_hole_count = getattr(args, "max_hole_count", None)
+    if max_hole_count is None:
+        max_hole_count = 1
+    v, faces, top, h, volume = refine.prepare_hybrid_source(original, source_faces, max_hole_count=max_hole_count)
+    repaired_holes = len(v) - len(original)
     topology = top.stats()
     pinned = pinned_vertices(v, faces, source_faces, top, config)
     base, votes = measure(v, faces, top, h, pinned)
@@ -578,7 +582,7 @@ def scan(path, args, weights, config):
         summary.append({"file": path.name, "method": name, "accepted_lines": len(specs),
                         "length_of_accepted_lines": sum(spec["run"][1] - spec["run"][0] for spec in specs),
                         "local_hypotheses": len(votes), "probability_above_half": stats["probability_above_half"],
-                        "median_edge": h, "protected_vertices": int(pinned.sum()),
+                        "median_edge": h, "protected_vertices": int(pinned.sum()), "repaired_holes": repaired_holes,
                         "require_localized_turn": require_localized_turn, "follow_curves": follow_curves,
                         "rounding_vertices": stats["rounding_vertices"],
                         "rounding_capped_vertices": stats["rounding_capped_vertices"],
@@ -607,6 +611,7 @@ def scan(path, args, weights, config):
             record = {"version": 1, "source_sha256": source_digest, "stl_sha256": stl_digest,
                       "regions_sha256": regions_digest, "confirmed_regions": confirmed,
                       "max_displacement": args.max_displacement,
+                      "max_hole_count": max_hole_count, "repaired_holes": repaired_holes,
                       "protect": config.get("protect", {}), "preserve_rounding": config.get("preserve_rounding", {})}
             with mesh.staged_output(output / "hybrid_export.json") as temporary:
                 temporary.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -697,12 +702,13 @@ def line_views(path, faces, variants, cameras):
     image.save(path)
 
 
-def align_saved(source, hybrid, config, *, max_displacement=None):
+def align_saved(source, hybrid, config, *, max_displacement=None, max_hole_count=None):
     target = hybrid.parent / "aligned"
     regions = hybrid.parent / "hybrid_regions.json"
     specs = json.loads(regions.read_text(encoding="utf-8"))
     metadata = hybrid.parent / "hybrid_export.json"
     masks = {key: config.get(key, {}) for key in ("protect", "preserve_rounding")}
+    expected_holes = None
     if metadata.exists():
         record = json.loads(metadata.read_text(encoding="utf-8"))
         if record.get("version") != 1 or not record.get("stl_sha256"):
@@ -710,6 +716,17 @@ def align_saved(source, hybrid, config, *, max_displacement=None):
         for path, key in ((source, "source_sha256"), (hybrid, "stl_sha256"), (regions, "regions_sha256")):
             if mesh.file_sha256(path) != record[key]:
                 raise ValueError(f"{path.name} differs from the verified hybrid export")
+        saved_limit = record.get("max_hole_count", 1)
+        expected_holes = record.get("repaired_holes")
+        if type(saved_limit) is not int or saved_limit < 0:
+            raise ValueError("Invalid hole repair limit in hybrid export metadata")
+        if ("repaired_holes" in record or "max_hole_count" in record) and (
+            type(expected_holes) is not int or not 0 <= expected_holes <= saved_limit
+        ):
+            raise ValueError("Invalid hole repair count in hybrid export metadata")
+        if max_hole_count is not None and max_hole_count != saved_limit:
+            raise ValueError("--max-hole-count differs from the verified hybrid export")
+        max_hole_count = saved_limit
         previous_cap = record.get("max_displacement")
         if previous_cap is not None:
             if (isinstance(previous_cap, bool) or not isinstance(previous_cap, (int, float))
@@ -730,7 +747,8 @@ def align_saved(source, hybrid, config, *, max_displacement=None):
     refine.align_existing(source, hybrid, target, {"creases": specs, "cameras": [cameras[0], *cameras],
                                                    **masks},
                           names=("Original", "Hybrid", "Aligned"), suffix="_hybrid_aligned",
-                          profile_metric=width, max_displacement=max_displacement)
+                          profile_metric=width, max_displacement=max_displacement,
+                          max_hole_count=1 if max_hole_count is None else max_hole_count, expected_holes=expected_holes)
 
 
 def cli():
@@ -751,7 +769,11 @@ def cli():
     p.add_argument("--visualize", action="store_true")
     p.add_argument("--max-lines", type=int, default=8)
     p.add_argument("--max-displacement", type=float, help="Global displacement cap in STL units")
+    p.add_argument("--max-hole-count", type=int,
+                   help="Small boundary loops to repair together (default 1; align-existing uses the saved setting)")
     args = p.parse_args()
+    if args.max_hole_count is not None and args.max_hole_count < 0:
+        p.error("--max-hole-count must be nonnegative")
     if args.train:
         train(args.output)
         return 0
@@ -772,7 +794,7 @@ def cli():
             p.error("--align-existing requires one original STL")
         try:
             align_saved(args.input, args.align_existing, config.get(args.input.name, {}),
-                        max_displacement=args.max_displacement)
+                        max_displacement=args.max_displacement, max_hole_count=args.max_hole_count)
         except (OSError, ValueError, KeyError) as error:
             p.exit(1, f"Alignment failed: {error}\n")
         return 0

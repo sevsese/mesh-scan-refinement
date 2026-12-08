@@ -159,29 +159,74 @@ class Topology:
         }
 
 
-def close_tiny_hole(vertices, faces, topology, h):
-    if not 3 <= len(topology.boundary) <= 12:
+def clear_cap_triangles(vertices, faces, first_cap, h):
+    """Test new caps against earlier nonincident triangles in bounded chunks."""
+    caps = vertices[faces[first_cap:]]
+    epsilon = 8e-6 * h
+    cap_low, cap_high = caps.min(axis=1) - epsilon, caps.max(axis=1) + epsilon
+    for start in range(0, len(faces), 65_536):
+        triangles = faces[start:start+65_536]
+        points = vertices[triangles]
+        low, high = points.min(axis=1), points.max(axis=1)
+        for i, cap in enumerate(caps):
+            ids = np.flatnonzero(np.all((low <= cap_high[i]) & (high >= cap_low[i]), axis=1))
+            ids = ids[start + ids < first_cap + i]
+            ids = ids[~np.any(triangles[ids, :, None] == faces[first_cap+i], axis=(1, 2))]
+            if len(ids):
+                repeated = np.broadcast_to(cap, (len(ids), 3, 3)).astype(np.float64)
+                if triangles_intersect(points[ids].astype(np.float64), repeated, epsilon).any():
+                    return False
+    return True
+
+
+def close_tiny_hole(vertices, faces, topology, h, max_hole_count=1):
+    if type(max_hole_count) is not int or max_hole_count < 0:
+        raise ValueError("max_hole_count must be a nonnegative integer")
+    if not 3 <= len(topology.boundary) <= 12*max_hole_count:
+        return vertices, faces
+    if topology.nonmanifold or len(topology.bad_fans) or topology.flips:
         return vertices, faces
     half = topology.boundary
     start, end = faces[half // 3, half % 3], faces[half // 3, CORNER[half % 3]]
     successors = dict(zip(start, end))
     if len(successors) != len(half) or set(start) != set(end):
         return vertices, faces
-    loop = [int(start[0])]
-    while successors[loop[-1]] != loop[0] and len(loop) <= len(half):
-        loop.append(int(successors[loop[-1]]))
-    if len(loop) != len(half) or len(set(loop)) != len(loop):
+    centers, caps, visited = [], [], set()
+    # Boundary half-edges are ordered by undirected edge key in Topology.
+    # This preserves the historical single-loop vertex and facet ordering.
+    for first in start:
+        if first in visited:
+            continue
+        if len(centers) == max_hole_count:
+            return vertices, faces
+        loop = []
+        current = int(first)
+        while current not in visited and len(loop) < 12:
+            visited.add(current)
+            loop.append(current)
+            current = int(successors[current])
+        if current != first or len(loop) < 3:
+            return vertices, faces
+        p = vertices[loop]
+        center = p.mean(axis=0)
+        relative = p - center
+        _, _, axes = np.linalg.svd(relative, full_matrices=False)
+        crosses = np.cross(relative, np.roll(relative, -1, axis=0)) @ axes[-1]
+        planar = relative @ axes[:2].T
+        # A self-crossing star can have the same sign at every fan triangle
+        # while circling its center more than once.
+        sweep = np.arctan2(np.abs(crosses), dot(planar, np.roll(planar, -1, axis=0))).sum()
+        if (norm(relative).max() > 4*h or np.abs(relative @ axes[-1]).max() > h
+                or not (np.all(crosses > 0) or np.all(crosses < 0)) or not np.isclose(sweep, 2*np.pi)):
+            return vertices, faces
+        cap = np.column_stack((np.roll(loop, -1), loop, np.full(len(loop), len(vertices) + len(centers))))
+        centers.append(center)
+        caps.append(cap.astype(np.int32))
+    filled = np.vstack((vertices, centers))
+    triangles = np.vstack((faces, *caps))
+    if not clear_cap_triangles(filled, triangles, len(faces), h):
         return vertices, faces
-    p = vertices[loop]
-    center = p.mean(axis=0)
-    relative = p - center
-    _, _, axes = np.linalg.svd(relative, full_matrices=False)
-    crosses = np.cross(relative, np.roll(relative, -1, axis=0)) @ axes[-1]
-    if (norm(relative).max() > 4 * h or np.abs(relative @ axes[-1]).max() > 1.0 * h
-            or not (np.all(crosses > 0) or np.all(crosses < 0))):
-        return vertices, faces
-    cap = np.column_stack((np.roll(loop, -1), loop, np.full(len(loop), len(vertices))))
-    return np.vstack((vertices, center)), np.vstack((faces, cap.astype(np.int32)))
+    return filled, triangles
 
 
 def normals_at_vertices(face_normals, faces, vertex_count, area=None):
@@ -883,7 +928,8 @@ def process(path, args, settings):
         raise ValueError(f"Unsafe input topology: {topology.stats()}")
 
     original_v, original_f = v, f
-    v, f = close_tiny_hole(v, f, topology, h)
+    v, f = close_tiny_hole(v, f, topology, h, getattr(args, "max_hole_count", 1))
+    stats["repaired_holes"] = len(v) - len(original_v)
     caps = len(f) - len(original_f)
     if caps:
         topology = Topology(f, len(v))
@@ -1008,10 +1054,14 @@ def cli():
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--backup", action="store_true")
     parser.add_argument("--check-intersections", action="store_true")
+    parser.add_argument("--max-hole-count", type=int, default=1,
+                        help="Maximum number of small boundary loops to repair together (0 disables repair)")
     parser.add_argument("--visualize", action="store_true")
     parser.add_argument("--preview", action="store_true")
     parser.add_argument("--benchmark", action="store_true")
     args = parser.parse_args()
+    if args.max_hole_count < 0:
+        parser.error("--max-hole-count must be nonnegative")
     if args.report and args.report.suffix.lower() != ".csv":
         parser.error("--report must name a CSV file")
     if args.benchmark:

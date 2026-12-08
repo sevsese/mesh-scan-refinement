@@ -61,3 +61,19 @@ jobs:
           python -c "from pathlib import Path; import reconstruct as m; _, v, f = m.synthetic_cube(); m.write_stl(Path('build/noisy_cube.stl'), v, f)"
           python hybrid_scan.py --input build/noisy_cube.stl --output build/export
           build/mesh-audit/mesh-audit --require-closed build/export/noisy_cube/noisy_cube_hybrid.stl
+      - name: Audit the marked circular crease before and after splitting
+        run: |
+          python benchmark_ring.py --output build/ring-input
+          python refine.py --input build/ring-input/ring.stl --settings build/ring-input/refine_settings.json --baseline-settings build/ring-input/settings.json --output build/ring-c
+          python refine.py --input build/ring-input/ring.stl --settings build/ring-input/refine_settings.json --baseline-settings build/ring-input/settings.json --align-existing build/ring-c/ring_C.stl --output build/ring-d
+          build/mesh-audit/mesh-audit --require-closed build/ring-c/ring_C.stl
+          build/mesh-audit/mesh-audit --require-closed build/ring-d/ring_D.stl
+      - name: Save the audited ring example
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ring-example
+          path: |
+            build/ring-input/
+            build/ring-c/
+            build/ring-d/
+          if-no-files-found: error

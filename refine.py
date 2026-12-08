@@ -302,14 +302,16 @@ def axis_hits_rounding(spec, boxes):
     return False
 
 
-def prepare_hybrid_source(original, source_faces):
+def prepare_hybrid_source(original, source_faces, *, max_hole_count=1, expected_holes=None):
     """Reproduce the ordered input facets used by the automatic STL exporter."""
     top = mesh.Topology(source_faces, len(original))
     a, b = top.edges.T
     h = float(np.median(mesh.norm(original[a] - original[b])))
     if h <= 0:
         raise ValueError("No positive mesh spacing")
-    v, faces = mesh.close_tiny_hole(original, source_faces, top, h)
+    v, faces = mesh.close_tiny_hole(original, source_faces, top, h, max_hole_count)
+    if expected_holes is not None and len(v) - len(original) != expected_holes:
+        raise ValueError("Source hole repair differs from the verified export")
     if len(v) != len(original):
         top = mesh.Topology(faces, len(v))
     topology = top.stats()
@@ -537,32 +539,44 @@ def subdivide_edges(vertices, faces, edge, fraction, middle, shift, rounding_box
 
 
 def align_existing(source_path, input_path, output_dir, config, *,
-                   names=("Original", "C", "D"), suffix="_D", profile_metric=None, max_displacement=None):
+                   names=("Original", "C", "D"), suffix="_D", profile_metric=None, max_displacement=None,
+                   max_hole_count=1, expected_holes=None):
     original, original_faces, _ = mesh.read_stl(source_path)
     start, faces, _ = mesh.read_stl(input_path)
     vertices, topology = start, mesh.Topology(faces, len(start))
     initial_stats = topology.stats()
-    fit_vertices, fit_faces = original, original_faces
-    source_h = None
+    try:
+        fit_vertices, fit_faces, _, source_h, _ = prepare_hybrid_source(
+            original, original_faces, max_hole_count=max_hole_count, expected_holes=expected_holes)
+    except ValueError as exc:
+        # Older uncapped alignments also accept open, consistently oriented reference patches.
+        if max_displacement is not None or expected_holes is not None or not str(exc).startswith("Unsafe mesh topology"):
+            raise
+        open_top = mesh.Topology(original_faces, len(original))
+        stats = open_top.stats()
+        if not stats["boundary_edges"] or any(stats[key] for key in ("nonmanifold_edges", "nonmanifold_vertices", "inconsistent_edges")):
+            raise
+        a, b = open_top.edges.T
+        source_h = float(np.median(mesh.norm(original[a]-original[b])))
+        fit_vertices, fit_faces = original, original_faces
     cap = None
     if max_displacement is not None:
-        reference, reference_faces, _, source_h, _ = prepare_hybrid_source(original, original_faces)
-        if len(reference) != len(start):
+        if len(fit_vertices) != len(start):
             raise ValueError("STL vertex counts differ; cannot verify displacement correspondence")
-        mapping = ordered_vertex_map(reference_faces, faces, len(start))
-        cap = AlignmentCap(reference[mapping], max_displacement)
+        mapping = ordered_vertex_map(fit_faces, faces, len(start))
+        cap = AlignmentCap(fit_vertices[mapping], max_displacement)
         cap.verify(start, "Existing hybrid STL")
-        fit_vertices, fit_faces = reference, reference_faces
     h = float(np.median(mesh.norm(start[topology.edges[:, 0]] - start[topology.edges[:, 1]])))
     fitted = []
     protected_bounds = tuple(config.get("protect", {}).values())
     rounding_boxes = rounding_bounds(config)
+    sample = mesh.geometry(fit_vertices, fit_faces)[:2]
     for spec in config.get("creases", []):
         if rounding_boxes and axis_hits_rounding(spec, rounding_boxes):
             fitted.append((spec, None, 0, 0))
             print(spec["name"], "skipped inside preserve_rounding", flush=True)
             continue
-        _, planes, _ = ridge(fit_vertices, fit_faces, spec, np.zeros(len(fit_vertices), bool), fit_vertices)
+        planes, _ = fit_flanks(*sample, spec)
         already_clipped = cap.clipped if cap is not None else 0
         vertices, faces, inserted = split_crease(vertices, faces, spec, planes, h, protected_bounds, rounding_boxes,
                                                  cap=cap)
@@ -573,10 +587,6 @@ def align_existing(source_path, input_path, output_dir, config, *,
     if config.get("circular_creases"):
         from circular_crease import fit
 
-        if source_h is None:
-            a, b = mesh.Topology(original_faces, len(original)).edges.T
-            source_h = float(np.median(mesh.norm(original[a]-original[b])))
-        sample = mesh.geometry(fit_vertices, fit_faces)[:2]
         for spec in config["circular_creases"]:
             model, _ = fit(fit_vertices, fit_faces, spec, source_h, sample=sample)
             before = float(np.median(model.error_by_sector(start)))
@@ -630,6 +640,8 @@ def align_existing(source_path, input_path, output_dir, config, *,
         if cap is not None:
             row.update(alignment_capped_vertices=clipped, **cap_stats)
         rows.append(row)
+    for row in rows:
+        row["repaired_holes"] = len(fit_vertices) - len(original)
     mesh.write_csv(output_dir / "alignment.csv", rows)
     cameras = config.get("cameras") or mesh.default_cameras(original)
     alignment_image(output_dir / "alignment.png", cameras[1:3] or cameras[:1],
@@ -682,7 +694,11 @@ def main(argv=None):
     cli.add_argument("--benchmark", action="store_true")
     cli.add_argument("--align-existing", type=Path, help="Align triangles to the fitted crease on an exported C STL")
     cli.add_argument("--max-displacement", type=float, help="Limit total displacement from the source during alignment")
+    cli.add_argument("--max-hole-count", type=int, default=1,
+                     help="Maximum number of small boundary loops to repair together (0 disables repair)")
     args = cli.parse_args(argv)
+    if args.max_hole_count < 0:
+        cli.error("--max-hole-count must be nonnegative")
     if args.max_displacement is not None and (not args.align_existing or not np.isfinite(args.max_displacement)
                                                or args.max_displacement <= 0):
         cli.error("--max-displacement requires --align-existing and a finite positive limit")
@@ -702,11 +718,11 @@ def main(argv=None):
         align_existing(args.input, args.align_existing, args.output,
                        {**config, "protect": baseline_settings.get("protect", {}),
                         "preserve_rounding": baseline_settings.get("preserve_rounding", {})},
-                       max_displacement=args.max_displacement)
+                       max_displacement=args.max_displacement, max_hole_count=args.max_hole_count)
         return
     args.output.mkdir(parents=True, exist_ok=True)
     source, f_original, _ = mesh.read_stl(args.input)
-    v, f, topology, h, _ = prepare_hybrid_source(source, f_original)
+    v, f, topology, h, _ = prepare_hybrid_source(source, f_original, max_hole_count=args.max_hole_count)
     stats = topology.stats()
     pinned = np.zeros(len(v), bool)
     for box in baseline_settings.get("protect", {}).values():
@@ -776,7 +792,7 @@ def main(argv=None):
     for name, model in variants:
         displacement = mesh.norm(model - v)
         row = {
-            "variant": name, **stats, "intersection_pairs_C": len(found),
+            "variant": name, **stats, "intersection_pairs_C": len(found), "repaired_holes": len(v)-len(source),
             "move_p95": float(np.percentile(displacement, 95)), "move_max": float(displacement.max()),
             "volume_change_percent": 100*(mesh.volume(model, f)/mesh.volume(v, f) - 1),
         }

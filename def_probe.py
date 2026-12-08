@@ -1,4 +1,4 @@
-"""Evaluate the official XYZ-only DEF checkpoint on two synthetic coupons and a sharp CAD control."""
+"""Evaluate the official XYZ-only DEF checkpoint on reference coupons or a local STL patch."""
 import argparse
 import hashlib
 import json
@@ -24,6 +24,8 @@ MODULES = {
 }
 PITCH = 0.025  # Projected XY lattice pitch in STL units.
 MODEL_RESOLUTION = 0.02  # Reference sampling distance of the high-resolution checkpoint.
+PATCH_POINTS = 4096
+PATCH_SEED = 45171
 
 
 def load_model(root, checkpoint, device, torch, yaml):
@@ -134,13 +136,124 @@ def line_distances(points):
     return np.linalg.norm(points[:, None, [0, 2]] - lines, axis=2).min(axis=1)
 
 
+def sample_patch(vertices, faces, bounds=None, seed=PATCH_SEED):
+    """Uniform area sampling, conditional on membership in the closed XYZ box."""
+    box = None
+    if bounds is not None:
+        box = np.asarray(bounds, dtype=np.float64).reshape(2, 3)
+        if not np.isfinite(box).all() or np.any(box[0] >= box[1]):
+            raise ValueError("Bounds require finite, strictly increasing XYZ limits")
+    if seed < 0:
+        raise ValueError("Sampling seed must be non-negative")
+    # Keep one weight per source face. Facet order and orientation stay intact.
+    area = np.zeros(len(faces), np.float64)
+    for start in range(0, len(faces), 100_000):
+        triangles = vertices[faces[start:start + 100_000]].astype(np.float64)
+        cross = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+        weights = np.linalg.norm(cross, axis=1)
+        if box is not None:
+            overlaps = np.all((triangles.min(axis=1) <= box[1]) & (triangles.max(axis=1) >= box[0]), axis=1)
+            weights[~overlaps] = 0
+        area[start:start + len(weights)] = weights
+    candidates = np.flatnonzero(area > 0)
+    if not len(candidates):
+        raise ValueError("No non-degenerate triangles within the requested extent")
+    cdf = np.cumsum(area[candidates], dtype=np.float64)
+    rng = np.random.default_rng(seed)
+    chosen, barycentric, points = [], [], []
+    remaining = PATCH_POINTS
+    attempted = 0
+    limit = 256 * PATCH_POINTS
+    while remaining and attempted < limit:
+        n = PATCH_POINTS if box is None else min(2 * PATCH_POINTS, limit - attempted)
+        bins = np.searchsorted(cdf, rng.random(n) * cdf[-1], side="right")
+        ids = candidates[np.minimum(bins, len(cdf) - 1)]
+        u, v = rng.random((2, n))
+        s = np.sqrt(u)
+        bary = np.column_stack((1 - s, s * (1 - v), s * v))
+        xyz = np.einsum("ni,nij->nj", bary, vertices[faces[ids]])
+        keep = np.arange(n) if box is None else np.flatnonzero(np.all((xyz >= box[0]) & (xyz <= box[1]), axis=1))
+        keep = keep[:remaining]
+        chosen.append(ids[keep])
+        barycentric.append(bary[keep])
+        points.append(xyz[keep])
+        remaining -= len(keep)
+        attempted += n
+    if remaining:
+        raise ValueError(f"Too little sampled surface inside bounds: {PATCH_POINTS-remaining}/{PATCH_POINTS} "
+                         f"points after {attempted} proposals")
+    face_id = np.concatenate(chosen)
+    tri = vertices[faces[face_id]].astype(np.float64)
+    normals = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    normals /= np.linalg.norm(normals, axis=1)[:, None]
+    return np.concatenate(points), normals, face_id, np.concatenate(barycentric), attempted
+
+
+def predict_patch(xyz, model, logits_to_scalar, device, torch):
+    """Return decoded model units and the center/radius used for the XYZ input."""
+    with torch.inference_mode():
+        x = torch.from_numpy(xyz.astype(np.float32)).to(device)
+        center = x.mean(dim=0)
+        centered = x - center
+        radius = centered.norm(dim=1).max()
+        scale = radius.item()
+        if not np.isfinite(scale) or scale <= 0:
+            raise ValueError("Patch has no finite, positive normalization radius")
+        pred = model((centered / radius)[None])
+        decoded = logits_to_scalar(pred, model.a, model.b, model.discretization, model.margin)
+        distances = decoded.clamp(0, 1).flatten().cpu().numpy()
+    if len(distances) != len(xyz) or not np.isfinite(distances).all():
+        raise ValueError("Invalid predicted distance field")
+    return distances, center.cpu().numpy(), scale
+
+
+def run_stl_patch(args, model, logits_to_scalar, device, torch):
+    path = args.patch_stl
+    digest = mesh.file_sha256(path)
+    vertices, faces, _ = mesh.read_stl(path)
+    seed = PATCH_SEED if args.seed is None else args.seed
+    xyz, normals, face_id, bary, attempts = sample_patch(vertices, faces, args.bounds, seed)
+    # Center in float64 before handing this arbitrary world coordinate frame to float32.
+    origin = xyz.mean(axis=0)
+    field, offset, radius = predict_patch(xyz - origin, model, logits_to_scalar, device, torch)
+    center = origin + offset.astype(np.float64)
+    arrays = dict(xyz=xyz, normals=normals, face_id=face_id, barycentric=bary, distances=field,
+                  patch_center=center, patch_radius=radius, source_sha256=np.array(digest))
+    metadata = {"mode": "local_stl_patch", "source_name": path.name, "source_sha256": digest,
+                "source_faces": len(faces), "upstream": "artonson/def", "revision": REVISION,
+                "checkpoint_sha256": CHECKPOINT_SHA256, "torch": torch.__version__, "device": device,
+                "seed": seed, "sampling": "uniform surface area, rejection within the requested bounds",
+                "bounds_stl": args.bounds, "proposed_points": attempts, "patch_points": PATCH_POINTS,
+                "face_index_base": 0, "distance_units": "DEF model units",
+                "frame": {"axes": np.eye(3).tolist(), "world_center": center.tolist(), "normalization_radius": radius,
+                          "float64_origin": origin.tolist(), "float32_center_offset": offset.tolist()},
+                "model_sampling_resolution": MODEL_RESOLUTION}
+    if args.sampling_pitch is not None:
+        arrays.update(sampling_pitch=args.sampling_pitch,
+                      converted_distances=field * (args.sampling_pitch / MODEL_RESOLUTION))
+        metadata["user_sampling_pitch_stl"] = args.sampling_pitch
+        metadata["stl_conversion"] = "DEF distance times user_sampling_pitch_stl / model_sampling_resolution"
+    with mesh.staged_output(args.output / "patch_distances.npz") as temporary:
+        with temporary.open("wb") as stream:
+            np.savez_compressed(stream, **arrays)
+    with mesh.staged_output(args.output / "patch_run.json") as temporary:
+        temporary.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+    print(f"{path.name}: predicted {len(xyz)} sampled points", flush=True)
+
+
 def run(args):
+    local = getattr(args, "patch_stl", None) is not None
+    if not local and any(getattr(args, key, None) is not None for key in ("bounds", "sampling_pitch", "seed")):
+        raise ValueError("--bounds, --sampling-pitch and --seed require --patch-stl")
+    if local and args.sampling_pitch is not None and (not np.isfinite(args.sampling_pitch) or args.sampling_pitch <= 0):
+        raise ValueError("--sampling-pitch must be finite and positive")
     try:
         import torch
         import yaml
-        from scipy.spatial import cKDTree  # Check optional dependencies before running the probe.
+        if not local:
+            from scipy.spatial import cKDTree  # Required for the synthetic ray correspondences.
     except ImportError as error:
-        raise ValueError("This optional probe requires PyTorch, PyYAML and SciPy in the active environment") from error
+        raise ValueError(f"Missing optional dependency: {error.name}") from error
     device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
     if device == "cuda" and not torch.cuda.is_available():
         raise ValueError("CUDA is unavailable in this PyTorch environment. Use --device cpu.")
@@ -150,6 +263,9 @@ def run(args):
     torch.backends.cudnn.allow_tf32 = False
     model, logits_to_scalar = load_model(args.def_root, args.checkpoint, device, torch, yaml)
     args.output.mkdir(parents=True, exist_ok=True)
+    if local:
+        run_stl_patch(args, model, logits_to_scalar, device, torch)
+        return
     xy, patches, roi = sampling_grid()
     rows, degraded_predictions, degraded_labels = [], [], []
     sharp, smooth = bp.profile_cases()
@@ -157,17 +273,11 @@ def run(args):
     for case in (sharp, smooth, sharp_control):
         xyz, cad, normals, face_id, bary = sample_top(case, xy)
         patch_scale, patch_center, fields = [], [], []
-        with torch.inference_mode():
-            for ids in patches:
-                x = torch.from_numpy(xyz[ids].astype(np.float32)).to(device)
-                center = x.mean(dim=0)
-                centered = x - center
-                radius = centered.norm(dim=1).max()
-                pred = model((centered / radius)[None])
-                distances = logits_to_scalar(pred, model.a, model.b, model.discretization, model.margin)
-                fields.append(distances.clamp(0, 1).flatten().cpu().numpy())
-                patch_scale.append(radius.item())
-                patch_center.append(center.cpu().numpy())
+        for ids in patches:
+            distances, center, radius = predict_patch(xyz[ids], model, logits_to_scalar, device, torch)
+            fields.append(distances)
+            patch_scale.append(radius)
+            patch_center.append(center)
         fields = np.stack(fields)
         joined = np.full((len(patches), len(xyz)), np.nan, np.float32)
         for i, ids in enumerate(patches):
@@ -210,6 +320,10 @@ if __name__ == '__main__':
     parser.add_argument("--checkpoint", type=Path, required=True, help="Local def-points-wo-v-regression-high-0.ckpt")
     parser.add_argument("--output", type=Path, default=Path("results/def"))
     parser.add_argument("--device", choices=("cpu", "cuda"), help="Default: CUDA when available, otherwise CPU")
+    parser.add_argument("--patch-stl", type=Path, help="Predict a field on 4096 area-sampled points of a local STL")
+    parser.add_argument("--bounds", type=float, nargs=6, metavar=("XMIN", "YMIN", "ZMIN", "XMAX", "YMAX", "ZMAX"))
+    parser.add_argument("--sampling-pitch", type=float, help="User-calibrated sampling pitch in STL units")
+    parser.add_argument("--seed", type=int, help=f"Local STL sampling seed (default {PATCH_SEED})")
     try:
         run(parser.parse_args())
     except (OSError, ValueError) as error:
