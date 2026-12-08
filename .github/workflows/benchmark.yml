@@ -25,6 +25,7 @@ jobs:
       - run: python sensitivity_benchmark.py --require-localized-turn
       - run: python curved_benchmark.py --require-localized-turn --output results/curves-strict
       - run: python curved_benchmark.py --follow-curves --visualize --output results/curves-follow
+      - run: python pose_benchmark.py --output results/pose
       - run: python refine.py --benchmark --output results/refined
       - name: Save CAD comparisons
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -39,6 +40,7 @@ jobs:
             results/curves-strict/*.csv
             results/curves-follow/*.csv
             results/curves-follow/*.png
+            results/pose/*.csv
             results/refined/*.csv
           if-no-files-found: error
 
