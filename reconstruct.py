@@ -448,7 +448,11 @@ def apply_reconstruction(v, faces, field, preset, pinned):
 
 
 def inside(vertices, bounds):
-    return np.all((vertices >= bounds[0]) & (vertices <= bounds[1]), axis=1)
+    lower, upper = np.asarray(bounds)
+    keep = (vertices[:, 0] >= lower[0]) & (vertices[:, 0] <= upper[0])
+    for axis in (1, 2):
+        keep &= (vertices[:, axis] >= lower[axis]) & (vertices[:, axis] <= upper[axis])
+    return keep
 
 
 def volume(vertices, faces):

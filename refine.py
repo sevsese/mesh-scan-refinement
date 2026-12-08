@@ -91,6 +91,24 @@ def frame(points, spec):
     return x, y, (2*z - z0 - z1) / (z1 - z0)
 
 
+def crease_bounds(spec, boxes):
+    """Conservative world-space bounds for boxes swept along the crease's run.
+
+    The exact tests in the local frame still decide which samples are used.
+    In a large scan most points can be discarded before that transformation.
+    """
+    boxes = np.asarray(boxes, dtype=np.float64)
+    lo, hi = boxes[:, 0].min(axis=0), boxes[:, 1].max(axis=0)
+    corners = np.array([[x + spec["origin_x"][0] + spec["origin_x"][1] * z,
+                         y + spec["origin_y"][0] + spec["origin_y"][1] * z, z]
+                        for z in spec["run"] for x in (lo[0], hi[0]) for y in (lo[1], hi[1])])
+    if "axes" in spec:
+        corners = np.linalg.solve(np.asarray(spec["axes"], dtype=np.float64), corners.T).T
+    lower, upper = corners.min(axis=0), corners.max(axis=0)
+    margin = 8 * np.finfo(np.float32).eps * max(1.0, np.abs(corners).max())
+    return lower - margin, upper + margin
+
+
 def patch_design(u, t):
     return np.column_stack((np.ones(len(u)), u, t, u*t, t*t))
 
@@ -121,15 +139,15 @@ def crossing(u, t, a, b):
     return u + intercept / slope
 
 
-def ridge(vertices, faces, spec, pinned, original, sample=None):
-    if sample is None:
-        points, normal, _ = mesh.geometry(original, faces)
-    else:
-        points, normal = sample
+def fit_flanks(points, normal, spec):
+    """Fit the two supporting patches in the original scan's coordinate frame."""
     if "axes" in spec:
         axes = np.asarray(spec["axes"])
         if axes.shape != (3, 3) or not np.allclose(axes @ axes.T, np.eye(3), atol=1e-6):
             raise ValueError("Crease axes must form an orthonormal basis")
+    nearby = mesh.inside(points, crease_bounds(spec, spec["flanks"]))
+    points, normal = points[nearby], normal[nearby]
+    if "axes" in spec:
         normal = normal @ axes.T
     x, y, t = frame(points, spec)
     sign = spec.get("side_sign", 1)
@@ -151,33 +169,42 @@ def ridge(vertices, faces, spec, pinned, original, sample=None):
     if not (a[1] > 0.52 and b[1] < -0.52):
         # The x-facing plane has w increasing with u, the y-facing one decreasing.
         raise ValueError("Unexpected orientation of the two flank fits")
-    x, y, t = frame(vertices, spec)
-    u, w = (sign*y - x) * s, (x + sign*y) * s
-    inside = (np.abs(t) <= 1) & ~pinned
-    ix = np.flatnonzero(inside)
-    u0, t0 = u[ix], t[ix]
-    x0, y0 = x[ix], y[ix]
+    return (a, b), {
+        "face_fit_mad": residuals[0], "side_fit_mad": residuals[1],
+        "face_support": counts[0], "side_support": counts[1],
+    }
+
+
+def ridge(vertices, faces, spec, pinned, original, sample=None):
+    if sample is None:
+        sample = mesh.geometry(original, faces)[:2]
+    (a, b), fit = fit_flanks(*sample, spec)
+    sign = spec.get("side_sign", 1)
+    s = np.sqrt(0.5)
+    ix = np.flatnonzero(mesh.inside(vertices, crease_bounds(spec, [spec["region"]])))
+    x, y, t = frame(vertices[ix], spec)
     low, high = spec["region"]
-    selected = (x0 >= low[0]) & (x0 <= high[0]) & (y0 >= low[1]) & (y0 <= high[1])
-    ix, u0, t0 = ix[selected], u0[selected], t0[selected]
+    selected = ((np.abs(t) <= 1) & ~pinned[ix] & (x >= low[0]) & (x <= high[0])
+                & (y >= low[1]) & (y <= high[1]))
+    ix, x, y, t0 = ix[selected], x[selected], y[selected], t[selected]
+    u0, w = (sign*y - x) * s, (x + sign*y) * s
     design = patch_design(u0, t0)
     wa, wb = design @ a, design @ b
     target = np.maximum(wa, wb) if spec.get("concave", False) else np.minimum(wa, wb)
     coordinate = crossing(u0, t0, a, b)
-    error = target - w[ix]
+    error = target - w
     band = spec["band"]
     good = (taper(np.abs(coordinate), band * 0.56, band) * taper(np.abs(t0), 0.76, 1)
             * taper(np.abs(error), spec["max_move"], 2.2 * spec["max_move"]))
-    correction = np.zeros_like(vertices)
     shift = np.clip(error, -spec["max_move"], spec["max_move"]) * good
-    correction[ix, 0] = s * shift
-    correction[ix, 1] = s * sign * shift
+    moved = np.zeros((len(ix), 3), dtype=vertices.dtype)
+    moved[:, 0] = s * shift
+    moved[:, 1] = s * sign * shift
     if "axes" in spec:
-        correction = (correction @ axes).astype(np.float32)
-    return correction, (a, b), {
-        "face_fit_mad": residuals[0], "side_fit_mad": residuals[1],
-        "face_support": counts[0], "side_support": counts[1],
-    }
+        moved = (moved @ np.asarray(spec["axes"])).astype(np.float32)
+    correction = np.zeros(vertices.shape, dtype=moved.dtype)
+    correction[ix] = moved
+    return correction, (a, b), fit
 
 
 def profile(vertices, faces, spec, model, longitudinal=(-0.72, 0.72), min_samples=12):
@@ -239,7 +266,43 @@ def profile_image(path, curves, spec):
     image.save(path)
 
 
-def split_crease(vertices, faces, spec, model, h, protected_bounds=()):
+def rounding_bounds(config):
+    settings = config.get("preserve_rounding", {})
+    if not isinstance(settings, dict):
+        raise ValueError("preserve_rounding must map names to [lower, upper] XYZ bounds")
+    boxes = []
+    for name, value in settings.items():
+        try:
+            bounds = np.asarray(value, dtype=float)
+        except (ValueError, TypeError) as error:
+            raise ValueError(f"Invalid preserve_rounding box: {name}") from error
+        if bounds.shape != (2, 3) or not np.isfinite(bounds).all() or np.any(bounds[0] > bounds[1]):
+            raise ValueError(f"Invalid preserve_rounding box: {name}")
+        boxes.append(bounds)
+    return tuple(boxes)
+
+
+def axis_hits_rounding(spec, boxes):
+    """Intersect the finite nominal crease axis with closed world-space boxes."""
+    run = np.asarray(spec["run"])
+    x = spec["origin_x"][0] + run * spec["origin_x"][1]
+    y = spec["origin_y"][0] + run * spec["origin_y"][1]
+    start, end = np.column_stack((x, y, run)) @ np.asarray(spec.get("axes", np.eye(3)))
+    delta = end - start
+    moving = delta != 0
+    for low, high in boxes:
+        if np.any((start[~moving] < low[~moving]) | (start[~moving] > high[~moving])):
+            continue
+        first = (low[moving] - start[moving]) / delta[moving]
+        last = (high[moving] - start[moving]) / delta[moving]
+        enter = np.minimum(first, last).max(initial=0.0)
+        leave = np.maximum(first, last).min(initial=1.0)
+        if enter <= leave:
+            return True
+    return False
+
+
+def split_crease(vertices, faces, spec, model, h, protected_bounds=(), rounding_boxes=()):
     """Insert shared vertices where the fitted crease crosses existing edges."""
     topology = mesh.Topology(faces, len(vertices))
     x, y, t = frame(vertices, spec)
@@ -285,8 +348,26 @@ def split_crease(vertices, faces, spec, model, h, protected_bounds=()):
     offset = np.column_stack(((dw-du)*s, (dw+du)*s*sign, np.zeros(len(du))))
     if "axes" in spec:
         offset = offset @ np.asarray(spec["axes"])
+    shift = (offset * taper(np.abs(t0), 0.64, 0.87)[:, None]).astype(np.float32)
+    if rounding_boxes:
+        # A thin box can cut through a triangle without containing any vertex.
+        # Bound each candidate parent triangle throughout the planned split motion.
+        involved = np.zeros(len(vertices), bool)
+        involved[edge] = True
+        parents = faces[involved[faces].any(axis=1)]
+        corners = vertices[parents]
+        reach = np.max(np.abs(shift), axis=0)
+        low, high = corners.min(axis=1) - reach, corners.max(axis=1) + reach
+        blocked = np.zeros(len(vertices), bool)
+        for box_low, box_high in rounding_boxes:
+            intersects = np.all((low <= box_high) & (high >= box_low), axis=1)
+            blocked[parents[intersects]] = True
+        keep = ~blocked[edge].any(axis=1)
+        edge, middle, shift = edge[keep], middle[keep], shift[keep]
+        if not len(edge):
+            return vertices, faces, 0
     step = np.zeros((len(vertices) + len(middle), 3), np.float32)
-    step[len(vertices):] = offset * taper(np.abs(t0), 0.64, 0.87)[:, None]
+    step[len(vertices):] = shift
     combined = np.vstack((vertices, middle))
 
     def key(i, j):
@@ -333,9 +414,14 @@ def align_existing(source_path, input_path, output_dir, config, *,
     h = float(np.median(mesh.norm(start[topology.edges[:, 0]] - start[topology.edges[:, 1]])))
     fitted = []
     protected_bounds = tuple(config.get("protect", {}).values())
+    rounding_boxes = rounding_bounds(config)
     for spec in config["creases"]:
+        if rounding_boxes and axis_hits_rounding(spec, rounding_boxes):
+            fitted.append((spec, None, 0))
+            print(spec["name"], "skipped inside preserve_rounding", flush=True)
+            continue
         _, planes, _ = ridge(original, original_faces, spec, np.zeros(len(original), bool), original)
-        vertices, faces, inserted = split_crease(vertices, faces, spec, planes, h, protected_bounds)
+        vertices, faces, inserted = split_crease(vertices, faces, spec, planes, h, protected_bounds, rounding_boxes)
         fitted.append((spec, planes, inserted))
         print(spec["name"], "split vertices", inserted, flush=True)
     if mesh.Topology(faces, len(vertices)).stats() != initial_stats:
@@ -354,8 +440,9 @@ def align_existing(source_path, input_path, output_dir, config, *,
 
     metric = profile_metric or standard_width
     rows = [{"crease": spec["name"], "inserted_vertices": inserted,
-             names[1]: metric(start, topology.faces, spec, planes),
-             names[2]: metric(vertices, faces, spec, planes), "intersection_pairs": len(found)}
+             names[1]: metric(start, topology.faces, spec, planes) if planes is not None else None,
+             names[2]: metric(vertices, faces, spec, planes) if planes is not None else None,
+             "rounding_axis_blocked": planes is None, "intersection_pairs": len(found)}
             for spec, planes, inserted in fitted]
     mesh.write_csv(output_dir / "alignment.csv", rows)
     alignment_image(output_dir / "alignment.png", config["cameras"][1:3],

@@ -133,13 +133,14 @@ def geometry_score(features):
                    * np.clip((features[:, 1] - 0.75)/0.21, 0, 1))
 
 
-def benchmark(output, weights):
+def benchmark(output, weights, *, require_localized_turn=False):
     clean, noisy, f = mesh.synthetic_cube()
     edge_mask = (np.abs(clean) > .999).sum(axis=1) == 2
     endpoint_axes = np.abs(clean[edge_mask]) > .999
     rows = []
     variants = [("CAD", clean)]
-    for name, result, specs in benchmark_variants(noisy, f, weights, max_lines=14):
+    for name, result, specs in benchmark_variants(noisy, f, weights, max_lines=14,
+                                                 require_localized_turn=require_localized_turn):
         variants.append((name, result))
         error = mesh.norm((result[edge_mask]-clean[edge_mask])*endpoint_axes)
         outside = np.maximum(np.abs(result)-1, 0)
@@ -261,6 +262,11 @@ def propose(votes, group, normal, h, index):
 
 def width(vertices, faces, spec, model):
     positions, angles, _ = refine.profile(vertices, faces, spec, model, min_samples=7)
+    return adaptive_width(positions, angles, spec, model)
+
+
+def adaptive_width(positions, angles, spec, model):
+    """Measure the supported 18–82% transition in an already binned profile."""
     if len(angles) < 12:
         return None
     a, b = model
@@ -276,7 +282,53 @@ def width(vertices, faces, spec, model):
     return float(np.diff(np.interp(cuts, a, positions))[0])
 
 
-def reconstruction(v, baseline, faces, votes, score, h, pinned, keep_lines):
+def source_turn_profile(points, normals, spec, model, h):
+    """Measure how much of the flank-to-flank turn is resolved within ±2 mesh spacings.
+
+    Inputs are original face centers and normals from the candidate's region.
+    Compare signed angles in the fitted cross section so convex and concave runs
+    have the same increasing normalized turn. Never measure the corrected mesh here.
+    """
+    x, y, t = refine.frame(points, spec)
+    normal = normals @ np.asarray(spec["axes"]).T
+    u, w = (y - x) * np.sqrt(0.5), (x + y) * np.sqrt(0.5)
+    a, b = model
+    position = refine.crossing(u, t, a, b) / h
+    design = refine.patch_design(u, t)
+    if spec["concave"]:
+        left, right = b, a
+        target = np.maximum(design @ a, design @ b)
+    else:
+        left, right = a, b
+        target = np.minimum(design @ a, design @ b)
+    # Match the existing profile check's depth and normal windows to exclude
+    # back-facing samples and points far from the fitted flanks.
+    outward = normal[:, 0] + normal[:, 1]
+    keep = (outward > 0.55) & (np.abs(target - w) < 2.5 * spec["max_move"])
+    angle = np.arctan2(normal[:, 0] - normal[:, 1], outward)
+    left_angle = np.arctan(left[1] + t * left[3])
+    right_angle = np.arctan(right[1] + t * right[3])
+    fraction = (angle - left_angle) / (right_angle - left_angle)
+
+    # Each window spans one mesh spacing. A sharp line should already approach
+    # its two flank normals here in every well-sampled part of the central run.
+    negative = keep & (np.abs(position + 2.0) <= 0.5)
+    positive = keep & (np.abs(position - 2.0) <= 0.5)
+    fractions = []
+    bounds = np.linspace(-0.8, 0.8, 4)
+    for lo, hi in zip(bounds[:-1], bounds[1:]):
+        section = (t >= lo) & (t < hi)
+        first, last = fraction[negative & section], fraction[positive & section]
+        if min(len(first), len(last)) >= 5:
+            ends = np.clip([np.median(first), np.median(last)], 0, 1)
+            fractions.append(float(ends[1] - ends[0]))
+    return {"source_turn_sections": len(fractions),
+            "source_turn_fraction_min": min(fractions) if fractions else None,
+            "source_turn_fraction_median": float(np.median(fractions)) if fractions else None}
+
+
+def reconstruction(v, baseline, faces, votes, score, h, pinned, keep_lines, *,
+                   require_localized_turn=False, rounding_boxes=(), accepted_profiles=None):
     sample = mesh.geometry(v, faces)[:2]
     proposal = baseline.copy()
     chosen = np.zeros(len(v), bool)
@@ -286,13 +338,24 @@ def reconstruction(v, baseline, faces, votes, score, h, pinned, keep_lines):
         row = {"line": index+1, "votes": len(group), "confidence_median": float(np.median(score[group]))}
         try:
             spec = propose(votes, group, normal, h, index+1)
+            if rounding_boxes and refine.axis_hits_rounding(spec, rounding_boxes):
+                row["rounding_axis_blocked"] = True
+                raise ValueError("Crease axis intersects a preserve_rounding box")
             delta, model, fit = refine.ridge(baseline, faces, spec, pinned, v, sample=sample)
             row.update(fit)
             affected = mesh.norm(delta) > .035*h
             if affected.sum() < 25 or np.count_nonzero(chosen & affected) > affected.sum()*.28:
                 raise ValueError("Insufficient or duplicate coverage")
+            region = in_region(sample[0], spec)
+            if require_localized_turn:
+                turn = source_turn_profile(sample[0][region], sample[1][region], spec, model, h)
+                row.update(turn)
+                if turn["source_turn_sections"] < 3:
+                    raise ValueError("Insufficient source profile support for a localized crease")
+                if turn["source_turn_fraction_min"] < 0.80:
+                    raise ValueError("Source normal turn is too broad for a localized crease")
             candidate, folds = mesh.constrain_step(v, faces, proposal + 0.91*delta - v)
-            sample_faces = isolated(v, faces, spec)
+            sample_faces = faces[region]
             before = width(baseline, sample_faces, spec, model)
             after = width(candidate, sample_faces, spec, model)
             row.update(width_before=before, width_after=after, fold_guard_pinned=folds,
@@ -303,6 +366,8 @@ def reconstruction(v, baseline, faces, votes, score, h, pinned, keep_lines):
             proposal = candidate
             chosen |= affected
             specs.append(spec)
+            if accepted_profiles is not None:
+                accepted_profiles.append((spec, model, sample_faces, row))
         except ValueError as error:
             row["status"] = str(error)
         rows.append(row)
@@ -311,12 +376,18 @@ def reconstruction(v, baseline, faces, votes, score, h, pinned, keep_lines):
     return proposal, chosen, specs, rows
 
 
+def in_region(points, spec):
+    nearby = np.flatnonzero(mesh.inside(points, refine.crease_bounds(spec, [spec["region"]])))
+    x, y, t = refine.frame(points[nearby], spec)
+    lo, hi = spec["region"]
+    keep = np.zeros(len(points), bool)
+    keep[nearby] = (np.abs(t) < 1) & (x > lo[0]) & (x < hi[0]) & (y > lo[1]) & (y < hi[1])
+    return keep
+
+
 def isolated(v, faces, spec):
     center, _, _ = mesh.geometry(v, faces)
-    x, y, t = refine.frame(center, spec)
-    lo, hi = spec["region"]
-    keep = ((np.abs(t) < 1) & (x > lo[0]) & (x < hi[0]) & (y > lo[1]) & (y < hi[1]))
-    return faces[keep]
+    return faces[in_region(center, spec)]
 
 
 def pinned_vertices(v, faces, source_faces, top, config):
@@ -334,7 +405,7 @@ def pinned_vertices(v, faces, source_faces, top, config):
 
 
 def reconstructed_variants(v, faces, top, h, pinned, base, votes, weights, *, compare,
-                           max_lines, relief, max_displacement=None):
+                           max_lines, relief, max_displacement=None, require_localized_turn=False, rounding_boxes=()):
     features = votes[:, 15:]
     geometric = geometry_score(features)
     probability = predict(features, weights)
@@ -343,29 +414,50 @@ def reconstructed_variants(v, faces, top, h, pinned, base, votes, weights, *, co
     methods = [("Geometry", geometric), ("Hybrid", learned)] if compare else [("Hybrid", learned)]
     reference_contacts = mesh.intersections(v, faces, h)
     a, b = top.edges.T
+    preserve = np.zeros(len(v), bool)
+    for box in rounding_boxes:
+        preserve |= mesh.inside(v, box)
+    fixed_for_sharpening = pinned | preserve
     for name, confidence in methods:
-        result, used, specs, lines = reconstruction(v, base, faces, votes, confidence, h, pinned, max_lines)
-        edge_mask = pinned | used
+        profiles = []
+        result, used, specs, lines = reconstruction(v, base, faces, votes, confidence, h, fixed_for_sharpening,
+                                                   max_lines, require_localized_turn=require_localized_turn,
+                                                   rounding_boxes=rounding_boxes, accepted_profiles=profiles)
+        edge_mask = fixed_for_sharpening | used
         edge_mask[a[used[b]]] = True
         edge_mask[b[used[a]]] = True
         smooth = refine.fit_quadrics(result, faces, top, h, edge_mask, relief)
         displacement = result + smooth - v
+        # A local fold guard may already have reverted an earlier proposal.
+        # Start rounded regions from A again before applying the global safeguards.
+        displacement[preserve] = base[preserve] - v[preserve]
+        capped = 0
         if max_displacement is not None:
             scale = max_displacement / np.maximum(mesh.norm(displacement), 1e-20)
+            capped = int(np.count_nonzero(scale[preserve] < 1))
             displacement *= np.minimum(1, scale)[:, None]
+        expected = v[preserve] + displacement[preserve]
         candidate, stopped = mesh.constrain_step(v, faces, displacement)
         candidate, contacts, reverted = mesh.guard_intersections(v, candidate, faces, h, reference_contacts)
         if not np.array_equal(candidate[pinned], v[pinned]):
             raise ValueError("Protected vertices moved")
+        restored = np.any(candidate[preserve] != expected, axis=1)
+        if not np.array_equal(candidate[preserve][restored], v[preserve][restored]):
+            raise ValueError("Rounded vertices diverged from the capped baseline and source")
         _, normals, area = mesh.geometry(candidate, faces)
         if (area <= 0).any() or (mesh.dot(normals, mesh.geometry(v, faces)[1]) <= 0).any():
             raise ValueError("Degenerate or reversed triangle")
         stats = {"intersection_pairs": len(contacts), "fold_guard_pinned": stopped,
-                 "intersection_guard_pinned": reverted, "probability_above_half": int((probability >= .5).sum())}
+                 "intersection_guard_pinned": reverted, "probability_above_half": int((probability >= .5).sum()),
+                 "rounding_vertices": int(preserve.sum()), "rounding_capped_vertices": capped,
+                 "rounding_reverted_vertices": int(restored.sum()),
+                 "rounding_blocked_axes": sum(bool(row.get("rounding_axis_blocked")) for row in lines)}
+        for spec, model, local_faces, row in profiles:
+            row["width_after_QA"] = width(candidate, local_faces, spec, model)
         yield name, candidate, specs, lines, stats
 
 
-def benchmark_variants(vertices, faces, weights, *, max_lines=8):
+def benchmark_variants(vertices, faces, weights, *, max_lines=8, require_localized_turn=False):
     """Yield (method, vertices, accepted crease specs) for an oriented synthetic mesh.
 
     Vertex correspondence is preserved. Original and A have no detected creases.
@@ -383,7 +475,7 @@ def benchmark_variants(vertices, faces, weights, *, max_lines=8):
     yield "A", base, []
     for name, candidate, specs, _, stats in reconstructed_variants(
         vertices, faces, top, h, pinned, base, votes, weights, compare=True, max_lines=max_lines,
-        relief=np.zeros(len(vertices), bool),
+        relief=np.zeros(len(vertices), bool), require_localized_turn=require_localized_turn,
     ):
         if stats["intersection_pairs"]:
             raise ValueError(f"{name} benchmark mesh has nonincident intersections")
@@ -391,6 +483,7 @@ def benchmark_variants(vertices, faces, weights, *, max_lines=8):
 
 
 def scan(path, args, weights, config):
+    rounding_boxes = refine.rounding_bounds(config)
     output = args.output / path.stem
     output.mkdir(parents=True, exist_ok=True)
     start = perf_counter()
@@ -422,6 +515,7 @@ def scan(path, args, weights, config):
     for name, candidate, specs, lines, stats in reconstructed_variants(
         v, faces, top, h, pinned, base, votes, weights, compare=args.compare,
         max_lines=args.max_lines, relief=relief, max_displacement=args.max_displacement,
+        require_localized_turn=args.require_localized_turn, rounding_boxes=rounding_boxes,
     ):
         print(f"{path.name}, {name}: {len(specs)} reconstructed lines", flush=True)
         filename = output / f"{path.stem}_{name.lower()}.stl"
@@ -435,6 +529,11 @@ def scan(path, args, weights, config):
                         "length_of_accepted_lines": sum(spec["run"][1] - spec["run"][0] for spec in specs),
                         "local_hypotheses": len(votes), "probability_above_half": stats["probability_above_half"],
                         "median_edge": h, "protected_vertices": int(pinned.sum()),
+                        "require_localized_turn": args.require_localized_turn,
+                        "rounding_vertices": stats["rounding_vertices"],
+                        "rounding_capped_vertices": stats["rounding_capped_vertices"],
+                        "rounding_reverted_vertices": stats["rounding_reverted_vertices"],
+                        "rounding_blocked_axes": stats["rounding_blocked_axes"],
                         "displacement_p95": float(np.quantile(displacement, .95)),
                         "displacement_max": float(displacement.max()),
                         "volume_change_percent": 100*(mesh.volume(candidate, faces)/volume-1),
@@ -446,11 +545,6 @@ def scan(path, args, weights, config):
         if config.get("rois"):
             summary[-1].update(mesh.roi_metrics(v, candidate, faces, config["rois"]))
         variants.append((name, candidate[:len(original)]))
-        for spec in specs:
-            _, model, _ = refine.ridge(base, faces, spec, pinned, v)
-            row = lines[int(spec["name"].rsplit("_", 1)[-1])-1]
-            sample = isolated(v, faces, spec)
-            row["width_after_QA"] = width(candidate, sample, spec, model)
         summary[-1]["confirmed_after_QA"] = sum(
             row.get("width_after_QA") is not None and row["width_after_QA"] < .93*row["width_before"]
             for row in lines
@@ -470,7 +564,7 @@ def scan(path, args, weights, config):
     return summary
 
 
-def benchmark_profiles(output, weights):
+def benchmark_profiles(output, weights, *, require_localized_turn=False):
     from benchmark_profiles import profile_cases
 
     output.mkdir(parents=True, exist_ok=True)
@@ -484,7 +578,8 @@ def benchmark_profiles(output, weights):
     rows = []
     for case in profile_cases():
         variants = [("CAD", case.clean)]
-        for name, result, specs in benchmark_variants(case.observed, case.faces, weights):
+        for name, result, specs in benchmark_variants(case.observed, case.faces, weights,
+                                                     require_localized_turn=require_localized_turn):
             rows.append({"case": case.name, "method": name, "accepted_lines": len(specs),
                          **case.metrics(result, specs)})
             variants.append((name, result))
@@ -530,7 +625,8 @@ def align_saved(source, hybrid, config):
         raise ValueError("No accepted creases to align")
     cameras = line_cameras(specs[:2], specs[0]["residual_scale"] * .05)
     refine.align_existing(source, hybrid, target, {"creases": specs, "cameras": [cameras[0], *cameras],
-                                                   "protect": config.get("protect", {})},
+                                                   "protect": config.get("protect", {}),
+                                                   "preserve_rounding": config.get("preserve_rounding", {})},
                           names=("Original", "Hybrid", "Aligned"), suffix="_hybrid_aligned",
                           profile_metric=width)
 
@@ -546,6 +642,8 @@ def cli():
                    help="Compare reconstruction methods on the CAD cube, V-groove and rounded control")
     p.add_argument("--align-existing", type=Path, help="Align a previously exported hybrid STL to its detected creases")
     p.add_argument("--compare", action="store_true")
+    p.add_argument("--require-localized-turn", action="store_true",
+                   help="Require concentrated normal turn in three sections of the original scan before sharpening")
     p.add_argument("--visualize", action="store_true")
     p.add_argument("--max-lines", type=int, default=8)
     p.add_argument("--max-displacement", type=float, help="Global displacement cap in STL units")
@@ -555,8 +653,8 @@ def cli():
         return 0
     if args.benchmark:
         with np.load(args.weights, allow_pickle=False) as weights:
-            benchmark(args.output, weights)
-            benchmark_profiles(args.output, weights)
+            benchmark(args.output, weights, require_localized_turn=args.require_localized_turn)
+            benchmark_profiles(args.output, weights, require_localized_turn=args.require_localized_turn)
         return 0
     if not args.input or not args.input.exists() or args.max_lines < 1:
         p.error("Specify an existing STL or directory and a positive --max-lines")

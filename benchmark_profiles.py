@@ -109,6 +109,10 @@ class ProfileCase:
 
     def metrics(self, vertices, specs):
         """Measure the reconstructed mesh on fixed world-Y planes, in STL units."""
+        return self.section_metrics(vertices, _segments(specs), _height(PROFILE_X, self.radius))
+
+    def section_metrics(self, vertices, segments, reference):
+        """Score vertices and accepted segments expressed in the coupon's local frame."""
         a, b = vertices[self.top_edges].transpose(1, 0, 2)
         sampled, center_errors, depth_errors, width_errors = [], [], [], []
         for y in SECTION_Y:
@@ -130,14 +134,13 @@ class ProfileCase:
                 depth_errors.append(abs(shoulder - z[bottom] - HALF_WIDTH))
                 width_errors.append(abs(_half_depth_width(x, z, bottom, shoulder) - HALF_WIDTH))
 
-        reference = _height(PROFILE_X, self.radius)
         sampled = np.asarray(sampled)
         metrics = {"profile_height_rms": float(np.sqrt(np.mean((sampled - reference)**2)))}
         if self.radius == 0:
             metrics.update(groove_bottom_location_rms=float(np.sqrt(np.mean(np.square(center_errors)))),
                            groove_depth_mae=float(np.mean(depth_errors)),
                            groove_half_depth_width_mae=float(np.mean(width_errors)),
-                           groove_axis_coverage=_groove_coverage(_segments(specs)))
+                           groove_axis_coverage=_groove_coverage(segments))
         else:
             def turn(heights):
                 slopes = np.diff(heights, axis=-1) / np.diff(PROFILE_X)
@@ -146,7 +149,7 @@ class ProfileCase:
             excess = np.maximum(turn(sampled) - turn(reference), 0.0)
             metrics.update(smooth_excess_turn_deg_p95=float(np.quantile(excess, 0.95)),
                            smooth_peak_excess_turn_deg_median=float(np.median(excess.max(axis=1))),
-                           smooth_false_lines=sum(int(_in_smooth_region(*line)) for line in _segments(specs)))
+                           smooth_false_lines=sum(int(_in_smooth_region(*line)) for line in segments))
         return metrics
 
 
