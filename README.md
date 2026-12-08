@@ -22,7 +22,7 @@ python -m pip install -r requirements.txt
 python hybrid_scan.py --input "модели" --settings settings.json --output results/hybrid
 ```
 
-При передаче одного STL добавьте `--compare --visualize` для сравнения с тем же методом без сети и для рендеров. `python hybrid_scan.py --train` сохраняет новый набор весов в `results/hybrid/crease_weights.npz`. Для запуска с ним передайте `--weights results/hybrid/crease_weights.npz`. `python hybrid_scan.py --benchmark` проверяет положение рёбер на отдельном кубе.
+При передаче одного STL добавьте `--compare --visualize` для сравнения с тем же методом без сети и для рендеров. `python hybrid_scan.py --train` сохраняет новый набор весов в `results/hybrid/crease_weights.npz`. Для запуска с ним передайте `--weights results/hybrid/crease_weights.npz`.
 
 После гибридного экспорта можно разделить треугольники вдоль автоматически найденных линий, чтобы убрать ступеньки от пересекающих кромку граней. Этот шаг использует сохранённые параметры рядом с моделью, ещё раз проверяет пересечения и пишет отдельный STL.
 
@@ -59,6 +59,16 @@ python reconstruct.py --input "модели" --output "reconstructed" --preset c
 Программа последовательно открывает детали и обновляет отчёт после каждой. Проблемы с геометрией дают код возврата 1, подробности появляются в CSV. Перед использованием итогового STL проверяйте строку для его варианта. Пресеты `A`, `conservative`, `aggressive` и `all` дают фильтр нормалей, два уровня реконструкции либо все три версии. `--dry-run` выполняет аудит входных файлов. Исходники остаются в исходной папке, а флаг `--backup` сохраняет побайтную копию в `originals/` внутри выходной папки.
 
 ## Повторить пилот и контрольный эксперимент
+
+Для проверки автоматического режима достаточно весов из репозитория. Следующая команда сравнивает исходную сетку, сглаживание A, геометрический и гибридный режимы на кубе, V-канавке и детали с намеренным скруглением.
+
+```powershell
+python hybrid_scan.py --benchmark --output results/hybrid
+```
+
+Файл `cube_reconstruction.csv` содержит ошибку поверхности и рёбер куба. В `profile_reconstruction.csv` записаны ошибки формы канавки и число ложных линий на скруглении. Для каждой детали создаётся PNG с эталоном CAD и четырьмя вариантами при одинаковом освещении. Эти файлы также доступны в артефакте `cad-benchmark` успешного прогона GitHub Actions. [Методика и результаты](docs/benchmarks.md)
+
+Для сравнения пресетов A и B и аудита папки используйте отдельные команды.
 
 ```powershell
 python reconstruct.py --input "модели/48.stl" --output results --settings settings.json --preset all --backup --visualize --check-intersections

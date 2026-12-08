@@ -135,34 +135,24 @@ def geometry_score(features):
 
 def benchmark(output, weights):
     clean, noisy, f = mesh.synthetic_cube()
-    top = mesh.Topology(f, len(noisy))
     edge_mask = (np.abs(clean) > .999).sum(axis=1) == 2
     endpoint_axes = np.abs(clean[edge_mask]) > .999
-    h = float(np.median(mesh.norm(noisy[top.edges[:, 0]]-noisy[top.edges[:, 1]])))
-    pinned = np.zeros(len(noisy), bool)
-    base, votes = measure(noisy, f, top, h, pinned)
-    geo = geometry_score(votes[:, 15:])
-    learned = geo * (.35+.65*predict(votes[:, 15:], weights))
     rows = []
-    candidates = [("Original", noisy, 0), ("A", base, 0)]
-    for name, scores in [("Geometry", geo), ("Hybrid", learned)]:
-        result, used, lines, _ = reconstruction(noisy, base, f, votes, scores, h, pinned, 14)
-        a, b = top.edges.T
-        safe = used.copy()
-        safe[a[used[b]]] = True
-        safe[b[used[a]]] = True
-        smooth = refine.fit_quadrics(result, f, top, h, safe, pinned)
-        candidate, _ = mesh.constrain_step(noisy, f, result + smooth - noisy)
-        candidates.append((name, candidate, len(lines)))
-    for name, result, lines in candidates:
+    variants = [("CAD", clean)]
+    for name, result, specs in benchmark_variants(noisy, f, weights, max_lines=14):
+        variants.append((name, result))
         error = mesh.norm((result[edge_mask]-clean[edge_mask])*endpoint_axes)
         outside = np.maximum(np.abs(result)-1, 0)
         surface = np.where(np.any(outside > 0, axis=1), mesh.norm(outside), 1-np.max(np.abs(result), axis=1))
-        rows.append({"method": name, "lines": lines, "edge_rms": float(np.sqrt(np.mean(error**2))),
+        rows.append({"method": name, "lines": len(specs), "edge_rms": float(np.sqrt(np.mean(error**2))),
                      "surface_rms": float(np.sqrt(np.mean(surface**2)))})
     if rows[-1]["lines"] == 0 or rows[-1]["edge_rms"] >= rows[1]["edge_rms"]:
         raise ValueError("The synthetic reconstruction did not improve on the baseline")
     mesh.write_csv(output / "cube_reconstruction.csv", rows)
+    line_views(output / "cube.png", f, variants, [
+        {"label": "Cube", "center": [0, 0, 0], "direction": [1, -1, 0.8], "span": 3.55},
+        {"label": "Outer edge", "center": [1, -1, 0], "direction": [0.85, -1, 0.47], "span": 0.76},
+    ])
 
 
 def line_groups(votes, confidence, h):
@@ -343,6 +333,63 @@ def pinned_vertices(v, faces, source_faces, top, config):
     return pinned
 
 
+def reconstructed_variants(v, faces, top, h, pinned, base, votes, weights, *, compare,
+                           max_lines, relief, max_displacement=None):
+    features = votes[:, 15:]
+    geometric = geometry_score(features)
+    probability = predict(features, weights)
+    # The learned score ranks geometric hypotheses. Vertex motion uses the same fitter.
+    learned = geometric * (0.35 + 0.65*probability)
+    methods = [("Geometry", geometric), ("Hybrid", learned)] if compare else [("Hybrid", learned)]
+    reference_contacts = mesh.intersections(v, faces, h)
+    a, b = top.edges.T
+    for name, confidence in methods:
+        result, used, specs, lines = reconstruction(v, base, faces, votes, confidence, h, pinned, max_lines)
+        edge_mask = pinned | used
+        edge_mask[a[used[b]]] = True
+        edge_mask[b[used[a]]] = True
+        smooth = refine.fit_quadrics(result, faces, top, h, edge_mask, relief)
+        displacement = result + smooth - v
+        if max_displacement is not None:
+            scale = max_displacement / np.maximum(mesh.norm(displacement), 1e-20)
+            displacement *= np.minimum(1, scale)[:, None]
+        candidate, stopped = mesh.constrain_step(v, faces, displacement)
+        candidate, contacts, reverted = mesh.guard_intersections(v, candidate, faces, h, reference_contacts)
+        if not np.array_equal(candidate[pinned], v[pinned]):
+            raise ValueError("Protected vertices moved")
+        _, normals, area = mesh.geometry(candidate, faces)
+        if (area <= 0).any() or (mesh.dot(normals, mesh.geometry(v, faces)[1]) <= 0).any():
+            raise ValueError("Degenerate or reversed triangle")
+        stats = {"intersection_pairs": len(contacts), "fold_guard_pinned": stopped,
+                 "intersection_guard_pinned": reverted, "probability_above_half": int((probability >= .5).sum())}
+        yield name, candidate, specs, lines, stats
+
+
+def benchmark_variants(vertices, faces, weights, *, max_lines=8):
+    """Yield (method, vertices, accepted crease specs) for an oriented synthetic mesh.
+
+    Vertex correspondence is preserved. Original and A have no detected creases.
+    Geometry and Hybrid use the STL pipeline's geometric safeguards. Their specs
+    are the regions accepted during reconstruction, before the final safeguards.
+    """
+    top = mesh.Topology(faces, len(vertices))
+    a, b = top.edges.T
+    h = float(np.median(mesh.norm(vertices[a] - vertices[b])))
+    if not np.isfinite(h) or h <= 0:
+        raise ValueError("No positive mesh spacing")
+    pinned = pinned_vertices(vertices, faces, faces, top, {})
+    base, votes = measure(vertices, faces, top, h, pinned)
+    yield "Original", vertices, []
+    yield "A", base, []
+    for name, candidate, specs, _, stats in reconstructed_variants(
+        vertices, faces, top, h, pinned, base, votes, weights, compare=True, max_lines=max_lines,
+        relief=np.zeros(len(vertices), bool),
+    ):
+        if stats["intersection_pairs"]:
+            raise ValueError(f"{name} benchmark mesh has nonincident intersections")
+        yield name, candidate, specs
+
+
 def scan(path, args, weights, config):
     output = args.output / path.stem
     output.mkdir(parents=True, exist_ok=True)
@@ -368,40 +415,17 @@ def scan(path, args, weights, config):
     pinned = pinned_vertices(v, faces, source_faces, top, config)
     base, votes = measure(v, faces, top, h, pinned)
     print(f"{path.name}: {len(votes)} local hypotheses", flush=True)
-    geometric = geometry_score(votes[:, 15:])
-    # The learned score is a prior over geometric hypotheses. It cannot move a vertex.
-    probability = predict(votes[:, 15:], weights)
-    learned = geometric * (0.35 + 0.65*probability)
-    names = [("Hybrid", learned)]
-    if args.compare:
-        names.insert(0, ("Geometry", geometric))
-    reference_contacts = mesh.intersections(v, faces, h)
     variants = [("Original", original), ("A", base[:len(original)])]
     summary = []
-    for name, confidence in names:
-        result, used, specs, lines = reconstruction(v, base, faces, votes, confidence, h, pinned, args.max_lines)
+    roi = config.get("rois", {}).get("small_relief", {}).get("bounds")
+    relief = mesh.inside(v, roi) if roi else np.zeros(len(v), bool)
+    for name, candidate, specs, lines, stats in reconstructed_variants(
+        v, faces, top, h, pinned, base, votes, weights, compare=args.compare,
+        max_lines=args.max_lines, relief=relief, max_displacement=args.max_displacement,
+    ):
         print(f"{path.name}, {name}: {len(specs)} reconstructed lines", flush=True)
-        a, b = top.edges.T
-        edge_mask = used.copy()
-        edge_mask[a[used[b]]] = True
-        edge_mask[b[used[a]]] = True
-        edge_mask |= pinned
-        roi = config.get("rois", {}).get("small_relief", {}).get("bounds")
-        relief = mesh.inside(v, roi) if roi else np.zeros(len(v), bool)
-        smooth = refine.fit_quadrics(result, faces, top, h, edge_mask, relief)
-        displacement = result + smooth - v
-        if args.max_displacement is not None:
-            scale = args.max_displacement / np.maximum(mesh.norm(displacement), 1e-20)
-            displacement *= np.minimum(1, scale)[:, None]
-        candidate, stopped = mesh.constrain_step(v, faces, displacement)
-        candidate, contacts, reverted = mesh.guard_intersections(v, candidate, faces, h, reference_contacts)
-        if not np.array_equal(candidate[pinned], v[pinned]):
-            raise ValueError("Protected vertices moved")
-        _, normals, area = mesh.geometry(candidate, faces)
-        if (area <= 0).any() or (mesh.dot(normals, mesh.geometry(v, faces)[1]) <= 0).any():
-            raise ValueError("Degenerate or reversed triangle")
         filename = output / f"{path.stem}_{name.lower()}.stl"
-        if not contacts:
+        if not stats["intersection_pairs"]:
             mesh.write_stl(filename, candidate, faces)
             reloaded, triangles, _ = mesh.read_stl(filename)
             if len(reloaded) != len(v) or mesh.Topology(triangles, len(reloaded)).stats() != topology:
@@ -409,16 +433,16 @@ def scan(path, args, weights, config):
         displacement = mesh.norm(candidate-v)
         summary.append({"file": path.name, "method": name, "accepted_lines": len(specs),
                         "length_of_accepted_lines": sum(spec["run"][1] - spec["run"][0] for spec in specs),
-                        "local_hypotheses": len(votes), "probability_above_half": int((probability >= .5).sum()),
+                        "local_hypotheses": len(votes), "probability_above_half": stats["probability_above_half"],
                         "median_edge": h, "protected_vertices": int(pinned.sum()),
                         "displacement_p95": float(np.quantile(displacement, .95)),
                         "displacement_max": float(displacement.max()),
                         "volume_change_percent": 100*(mesh.volume(candidate, faces)/volume-1),
-                        "intersection_pairs": len(contacts), "fold_guard_pinned": stopped,
-                        "intersection_guard_pinned": reverted,
+                        "intersection_pairs": stats["intersection_pairs"], "fold_guard_pinned": stats["fold_guard_pinned"],
+                        "intersection_guard_pinned": stats["intersection_guard_pinned"],
                         "seconds": round(perf_counter()-start, 2), "peak_mib": mesh.peak_mib(),
-                        "output": filename.name if not contacts else "",
-                        "qa": "NONINCIDENT_TEST_PASS" if not contacts else "FAIL_INTERSECTIONS"})
+                        "output": filename.name if not stats["intersection_pairs"] else "",
+                        "qa": "NONINCIDENT_TEST_PASS" if not stats["intersection_pairs"] else "FAIL_INTERSECTIONS"})
         if config.get("rois"):
             summary[-1].update(mesh.roi_metrics(v, candidate, faces, config["rois"]))
         variants.append((name, candidate[:len(original)]))
@@ -444,6 +468,28 @@ def scan(path, args, weights, config):
         cameras = config.get("cameras", mesh.default_cameras(original))
         mesh.save_sheets(output, source_faces, variants, cameras)
     return summary
+
+
+def benchmark_profiles(output, weights):
+    from benchmark_profiles import profile_cases
+
+    output.mkdir(parents=True, exist_ok=True)
+    cameras = [
+        {"label": "Oblique", "direction": [0.55, -0.75, 0.75]},
+        {"label": "Longitudinal view", "direction": [0.12, -1.0, 0.35]},
+    ]
+    for camera in cameras:
+        camera.update(center=[0.0, 0.0, -0.22], span=1.65)
+
+    rows = []
+    for case in profile_cases():
+        variants = [("CAD", case.clean)]
+        for name, result, specs in benchmark_variants(case.observed, case.faces, weights):
+            rows.append({"case": case.name, "method": name, "accepted_lines": len(specs),
+                         **case.metrics(result, specs)})
+            variants.append((name, result))
+        line_views(output / f"{case.name}.png", case.faces, variants, cameras)
+    mesh.write_csv(output / "profile_reconstruction.csv", rows)
 
 
 def line_cameras(specs, h):
@@ -496,7 +542,8 @@ def cli():
     p.add_argument("--weights", type=Path, default=DEFAULT_WEIGHTS)
     p.add_argument("--settings", type=Path)
     p.add_argument("--train", action="store_true")
-    p.add_argument("--benchmark", action="store_true")
+    p.add_argument("--benchmark", action="store_true",
+                   help="Compare reconstruction methods on the CAD cube, V-groove and rounded control")
     p.add_argument("--align-existing", type=Path, help="Align a previously exported hybrid STL to its detected creases")
     p.add_argument("--compare", action="store_true")
     p.add_argument("--visualize", action="store_true")
@@ -509,6 +556,7 @@ def cli():
     if args.benchmark:
         with np.load(args.weights, allow_pickle=False) as weights:
             benchmark(args.output, weights)
+            benchmark_profiles(args.output, weights)
         return 0
     if not args.input or not args.input.exists() or args.max_lines < 1:
         p.error("Specify an existing STL or directory and a positive --max-lines")
