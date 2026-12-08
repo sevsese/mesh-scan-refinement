@@ -36,3 +36,23 @@ jobs:
             results/sensitivity*.csv
             results/refined/*.csv
           if-no-files-found: error
+
+  mesh-audit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.12'
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libcgal-dev
+      - run: cmake -S tools/mesh-audit -B build/mesh-audit -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build/mesh-audit
+      - run: ctest --test-dir build/mesh-audit --output-on-failure
+      - run: python -m pip install -r requirements.txt
+      - name: Audit the reloaded Hybrid STL with CGAL
+        run: |
+          python -c "from pathlib import Path; import reconstruct as m; _, v, f = m.synthetic_cube(); m.write_stl(Path('build/noisy_cube.stl'), v, f)"
+          python hybrid_scan.py --input build/noisy_cube.stl --output build/export
+          build/mesh-audit/mesh-audit --require-closed build/export/noisy_cube/noisy_cube_hybrid.stl
