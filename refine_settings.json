@@ -1,0 +1,40 @@
+{
+  "48.stl": {
+    "creases": [
+      {
+        "name": "panel_crease",
+        "run": [-12.9, -4.05],
+        "origin_x": [3.25, 0.205],
+        "origin_y": [4.58, 0.032],
+        "flanks": [
+          [[-0.14, -0.68], [0.17, -0.27]],
+          [[-0.55, -0.17], [-0.15, 0.10]]
+        ],
+        "region": [[-0.57, -0.61], [0.2, 0.12]],
+        "band": 0.29,
+        "max_move": 0.11
+      },
+      {
+        "name": "panel_channel",
+        "run": [-10.1, -4.05],
+        "origin_x": [3.25, 0.205],
+        "origin_y": [4.58, 0.032],
+        "flanks": [
+          [[-1.51, 0.14], [-1.22, 0.43]],
+          [[-1.17, -0.11], [-0.91, 0.12]]
+        ],
+        "region": [[-1.52, -0.12], [-0.89, 0.41]],
+        "concave": true,
+        "band": 0.25,
+        "max_move": 0.10
+      }
+    ],
+    "cameras": [
+      {"label": "Overview", "direction": [1, 0.25, 0.10], "center": [-1.78, 2.51, -1.88], "span": 46.8},
+      {"label": "Panel edge and channel", "direction": [1, 0.88, 0.13], "center": [1.0, 3.82, -8.42], "span": 10.9},
+      {"label": "Crease close-up", "direction": [1, 0.93, 0.10], "center": [1.76, 4.24, -7.55], "span": 3.8},
+      {"label": "Shoulder and rim", "direction": [1, 0.9, 0.12], "center": [1.5, 8.0, 11.6], "span": 14.5},
+      {"label": "Small relief", "direction": [1, 0.12, 0.08], "center": [2.65, 2.69, -2.84], "span": 4.3}
+    ]
+  }
+}

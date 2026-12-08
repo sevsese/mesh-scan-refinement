@@ -1,0 +1,17 @@
+# Scan inputs and local outputs
+/модели/
+/models/
+/results/
+*.stl
+*.ply
+*.obj
+*.3mf
+
+# Local environments and credentials
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+Thumbs.db
+.DS_Store

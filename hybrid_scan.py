@@ -1,0 +1,541 @@
+"""Automatic crease detection, two-flank reconstruction and protected fairing."""
+
+import argparse
+import json
+from pathlib import Path
+from time import perf_counter
+
+import numpy as np
+
+import reconstruct as mesh
+import refine
+
+
+DEFAULT_WEIGHTS = Path(__file__).resolve().parent / "weights" / "crease_weights.npz"
+
+
+def measure(v, f, top, h, pinned):
+    baseline, guide, broad, _ = mesh.denoise(v, f, top, h, pinned, 0.65*h)
+    votes = mesh.reconstruction_field(baseline, top, guide, broad, h, pinned, pinned, votes_only=True)
+    return baseline, votes
+
+
+def sheet(rng, index, held_out):
+    n, m = 42, 48
+    x, t = np.meshgrid(np.linspace(-1, 1, n), np.linspace(-1.13, 1.13, m), indexing="ij")
+    x += rng.uniform(-0.011, 0.011, x.shape)
+    t += rng.uniform(-0.011, 0.011, t.shape)
+    bending = rng.uniform(-0.30, 0.30)
+    if held_out:
+        curve = bending * np.sin(1.8*t) + rng.uniform(-0.11, 0.11)*t*t
+    else:
+        curve = bending*t*t + rng.uniform(-0.22, 0.22)*t
+    drift = rng.uniform(-0.10, 0.10)
+    camber = rng.uniform(-0.14, 0.14)
+    z0 = drift*t + camber*t*t
+    offset = x - curve
+    slope = rng.uniform(0.52, 1.24) * (1 if index % 2 else -1)
+    radius = rng.uniform(0.062, 0.155)
+    feature = index % 5 < 3
+    crown = rng.uniform(-0.12, 0.12) * offset * offset
+    if feature:
+        exact = z0 + slope*np.abs(offset) + crown
+        sampled = z0 + slope*np.sqrt(offset**2 + radius**2) + crown
+    else:
+        frequency = rng.uniform(3.0, 8.0) if index % 2 else rng.uniform(1.0, 3.8)
+        exact = sampled = z0 + slope/frequency*np.cos(frequency*offset) + crown
+    noise = rng.normal(0, rng.uniform(0.002, 0.016), x.shape)
+    noise += rng.uniform(0.001, 0.009) * np.sin(x*22 + t*32)
+    clean = np.stack((x, t, exact), axis=-1).reshape(-1, 3).astype(np.float32)
+    observed = clean.copy()
+    observed[:, 2] = (sampled + noise).ravel()
+    ids = np.arange(n*m, dtype=np.int32).reshape(n, m)
+    q = np.stack((ids[:-1, :-1], ids[1:, :-1], ids[1:, 1:], ids[:-1, 1:]), axis=-1).reshape(-1, 4)
+    faces = np.vstack((q[:, [0, 1, 2]], q[:, [0, 2, 3]]))
+    def reference(points):
+        order = np.argsort(t[n//2])
+        xx = np.interp(points[:, 1], t[n//2][order], curve[n//2][order])
+        zz = drift*points[:, 1] + camber*points[:, 1]**2
+        return np.hypot(points[:, 0] - xx, points[:, 2] - zz)
+
+    return clean, observed, faces, feature, reference
+
+
+def examples(count, seed, held_out):
+    rng = np.random.default_rng(seed)
+    rows, labels = [], []
+    for index in range(count):
+        _, v, f, has_edge, reference = sheet(rng, index, held_out)
+        top = mesh.Topology(f, len(v))
+        h = float(np.median(mesh.norm(v[top.edges[:, 0]] - v[top.edges[:, 1]])))
+        pinned = np.zeros(len(v), bool)
+        pinned[top.unsafe] = True
+        _, votes = measure(v, f, top, h, pinned)
+        central = np.abs(votes[:, 1]) < 0.88
+        votes = votes[central]
+        rows.append(votes[:, 15:])
+        labels.append((reference(votes[:, :3]) < 1.30*h) & has_edge)
+    return np.vstack(rows), np.concatenate(labels)
+
+
+def sigmoid(x):
+    return 1 / (1 + np.exp(-np.clip(x, -35, 35)))
+
+
+def train(output):
+    output.mkdir(parents=True, exist_ok=True)
+    x, y = examples(45, 731, False)
+    test, truth = examples(15, 819, True)
+    if min(y.sum(), (~y).sum()) < 25 or min(truth.sum(), (~truth).sum()) < 10:
+        raise ValueError("Insufficient synthetic support for learning")
+    center, scale = x.mean(axis=0), x.std(axis=0) + 1e-4
+    x = np.clip((x - center)/scale, -6, 6).astype(np.float32)
+    rng = np.random.default_rng(45)
+    w = rng.normal(0, 0.24, (x.shape[1], 24)).astype(np.float32)
+    bias = np.zeros(24, np.float32)
+    o = rng.normal(0, 0.17, 24).astype(np.float32)
+    intercept = np.zeros(1, np.float32)
+    positive, negative = np.flatnonzero(y), np.flatnonzero(~y)
+    for step in range(1250):
+        ids = np.r_[rng.choice(positive, 128), rng.choice(negative, 128)]
+        hidden = np.tanh(x[ids] @ w + bias)
+        error = (sigmoid(hidden @ o + intercept) - y[ids]) / len(ids)
+        back = error[:, None] * o * (1 - hidden*hidden)
+        learning_rate = 0.045 if step < 900 else 0.018
+        w -= learning_rate*(x[ids].T @ back + (0.002*w))
+        bias -= learning_rate*back.sum(axis=0)
+        o -= learning_rate*(hidden.T @ error + 0.002*o)
+        intercept -= learning_rate*error.sum()
+    weights = {"center": center, "scale": scale, "w": w, "bias": bias, "o": o, "intercept": intercept}
+    np.savez_compressed(output / "crease_weights.npz", **weights)
+    p = predict(test, weights)
+    geo = geometry_score(test)
+    rows = []
+    for method, score in [("geometric", geo), ("mlp", p)]:
+        for target in (0.50, 0.65, 0.80):
+            predicted = score >= target
+            tp, fp, fn = int((predicted & truth).sum()), int((predicted & ~truth).sum()), int((~predicted & truth).sum())
+            rows.append({"method": method, "threshold": target, "train_patches": 45, "held_out_patches": 15,
+                         "train_votes": len(y), "test_votes": len(truth), "positive_train": int(y.sum()),
+                         "positive_test": int(truth.sum()), "true_positives": tp, "false_positives": fp,
+                         "precision": tp/max(tp+fp, 1), "recall": tp/max(tp+fn, 1)})
+    mesh.write_csv(output / "classifier_holdout.csv", rows)
+    print(json.dumps(rows, ensure_ascii=False, indent=2), flush=True)
+
+
+def predict(x, weights):
+    scaled = np.clip((x - weights["center"])/weights["scale"], -6, 6)
+    return sigmoid(np.tanh(scaled @ weights["w"] + weights["bias"]) @ weights["o"] + weights["intercept"])
+
+
+def geometry_score(features):
+    return np.sqrt(np.clip((features[:, 0] - 0.3)/0.5, 0, 1)
+                   * np.clip((features[:, 1] - 0.75)/0.21, 0, 1))
+
+
+def benchmark(output, weights):
+    clean, noisy, f = mesh.synthetic_cube()
+    top = mesh.Topology(f, len(noisy))
+    edge_mask = (np.abs(clean) > .999).sum(axis=1) == 2
+    endpoint_axes = np.abs(clean[edge_mask]) > .999
+    h = float(np.median(mesh.norm(noisy[top.edges[:, 0]]-noisy[top.edges[:, 1]])))
+    pinned = np.zeros(len(noisy), bool)
+    base, votes = measure(noisy, f, top, h, pinned)
+    geo = geometry_score(votes[:, 15:])
+    learned = geo * (.35+.65*predict(votes[:, 15:], weights))
+    rows = []
+    candidates = [("Original", noisy, 0), ("A", base, 0)]
+    for name, scores in [("Geometry", geo), ("Hybrid", learned)]:
+        result, used, lines, _ = reconstruction(noisy, base, f, votes, scores, h, pinned, 14)
+        a, b = top.edges.T
+        safe = used.copy()
+        safe[a[used[b]]] = True
+        safe[b[used[a]]] = True
+        smooth = refine.fit_quadrics(result, f, top, h, safe, pinned)
+        candidate, _ = mesh.constrain_step(noisy, f, result + smooth - noisy)
+        candidates.append((name, candidate, len(lines)))
+    for name, result, lines in candidates:
+        error = mesh.norm((result[edge_mask]-clean[edge_mask])*endpoint_axes)
+        outside = np.maximum(np.abs(result)-1, 0)
+        surface = np.where(np.any(outside > 0, axis=1), mesh.norm(outside), 1-np.max(np.abs(result), axis=1))
+        rows.append({"method": name, "lines": lines, "edge_rms": float(np.sqrt(np.mean(error**2))),
+                     "surface_rms": float(np.sqrt(np.mean(surface**2)))})
+    if rows[-1]["lines"] == 0 or rows[-1]["edge_rms"] >= rows[1]["edge_rms"]:
+        raise ValueError("The synthetic reconstruction did not improve on the baseline")
+    mesh.write_csv(output / "cube_reconstruction.csv", rows)
+
+
+def line_groups(votes, confidence, h):
+    """Find contiguous, approximately linear runs with a stable pair of flank normals."""
+    keep = confidence >= 0.20
+    if keep.sum() < 15:
+        return []
+    ids = np.flatnonzero(keep)
+    points, first, second = np.split(votes[ids, :9], 3, axis=1)
+    weight = confidence[ids]
+    tangent = mesh.unit(np.cross(first, second))
+    rng = np.random.default_rng(64)
+    seeds = rng.choice(len(points), min(370, len(points)), replace=False, p=weight/weight.sum())
+    proposals = []
+    for seed in seeds:
+        relative = points - points[seed]
+        direct = (np.minimum(first @ first[seed], second @ second[seed]) > .90)
+        swapped = (np.minimum(first @ second[seed], second @ first[seed]) > .90)
+        orientation = np.abs(tangent @ tangent[seed]) > .88
+        which = np.flatnonzero((direct | swapped) & orientation)
+        if len(which) < 15:
+            continue
+        along = relative[which] @ tangent[seed]
+        across = mesh.norm(relative[which] - along[:, None]*tangent[seed])
+        nearby = which[(np.abs(along) < 24*h) & (across < 3.5*h)]
+        if len(nearby) < 10:
+            continue
+        center = np.average(points[nearby], axis=0, weights=weight[nearby])
+        q = points[nearby] - center
+        covariance = (q * weight[nearby, None]).T @ q
+        values, vectors = np.linalg.eigh(covariance)
+        direction = vectors[:, -1]
+        if values[-1] < 6*values[-2] or abs(direction @ tangent[seed]) < .92:
+            continue
+        shifted = points[which] - center
+        along = shifted @ direction
+        across = mesh.norm(shifted - along[:, None]*direction)
+        band = (across < 1.35*h) & (np.abs(tangent[which] @ direction) > .88)
+        order = np.argsort(along[band])
+        run, along = which[band][order], along[band][order]
+        seams = np.r_[0, np.flatnonzero(np.diff(along) > 4.2*h)+1, len(along)]
+        for a, b in zip(seams[:-1], seams[1:]):
+            if b-a < 15 or along[b-1] - along[a] < 17*h:
+                continue
+            selected = run[a:b]
+            score = (along[b-1] - along[a]) * np.sqrt(np.sum(weight[selected]))
+            proposals.append((float(score), ids[selected], first[seed]))
+    proposals.sort(key=lambda item: item[0], reverse=True)
+    seen = np.zeros(len(votes), bool)
+    result = []
+    for score, group, n in proposals:
+        if seen[group].mean() > 0.36:
+            continue
+        seen[group] = True
+        result.append((score, group, n))
+        if len(result) == 22:
+            break
+    return result
+
+
+def propose(votes, group, normal, h, index):
+    point, a, b, pa, pb = np.split(votes[group, :15], 5, axis=1)
+    swap = (b @ normal) > (a @ normal)
+    a, b = np.where(swap[:, None], b, a), np.where(swap[:, None], a, b)
+    pa, pb = np.where(swap[:, None], pb, pa), np.where(swap[:, None], pa, pb)
+    center = np.median(point, axis=0)
+    _, _, basis = np.linalg.svd(point - center, full_matrices=False)
+    z = basis[0]
+    distance = mesh.norm((point - center) - ((point - center) @ z)[:, None]*z)
+    if np.median(distance) > 0.73*h:
+        raise ValueError("Curved or dispersed line")
+    n1 = mesh.unit(np.mean(a, axis=0))
+    n2 = mesh.unit(np.mean(b, axis=0))
+    angle = np.degrees(np.arccos(np.clip(n1 @ n2, -1, 1)))
+    if not 56 < angle < 126:
+        raise ValueError("Insufficient angular separation for this reconstruction")
+    bis = mesh.unit(n1+n2 - ((n1+n2) @ z)*z)
+    transverse = mesh.unit(n1-n2 - ((n1-n2) @ z)*z - ((n1-n2) @ bis)*bis)
+    axes = np.vstack(((bis+transverse)/np.sqrt(2), (bis-transverse)/np.sqrt(2), z))
+    center_xy = (axes @ center)[:2]
+    p_xy = [(points @ axes.T)[:, :2] - center_xy for points in (pa, pb)]
+    signs = np.stack((mesh.dot(pb-pa, a), mesh.dot(pa-pb, b)), axis=1)
+    inside = (signs > 0.5*h).all(axis=1)
+    outside = (signs < -0.5*h).all(axis=1)
+    if max(inside.mean(), outside.mean()) < 0.76:
+        raise ValueError("Uncertain concave/convex assignment")
+    boxes = []
+    for k, sample in enumerate(p_xy):
+        low, high = np.quantile(sample, [0.16, 0.84], axis=0)
+        if (high-low).max() > 5.8*h:
+            raise ValueError("Unstable flank location")
+        margin = np.array([0.95, 1.60])*h
+        if k:
+            margin = margin[::-1]
+        boxes.append(np.stack((low-margin, high+margin)).tolist())
+    ends = np.quantile(point @ z, [0.045, 0.955]) + np.array([-0.35, 0.35])*h
+    all_xy = np.vstack(p_xy)
+    lower = np.maximum(np.minimum(0, np.quantile(all_xy, 0.10, axis=0)) - 2*h, -9*h)
+    upper = np.minimum(np.maximum(0, np.quantile(all_xy, 0.90, axis=0)) + 2*h, 9*h)
+    return {"name": f"crease_{index:02d}", "axes": axes.astype(float).tolist(), "run": ends.tolist(),
+            "origin_x": [float(center_xy[0]), 0], "origin_y": [float(center_xy[1]), 0],
+            "flanks": boxes, "region": np.vstack((lower, upper)).tolist(), "band": 5.8*h,
+            "max_move": 1.75*h, "concave": bool(inside.mean() > outside.mean()),
+            "residual_scale": h/.05, "min_bin": 5}
+
+
+def width(vertices, faces, spec, model):
+    positions, angles, _ = refine.profile(vertices, faces, spec, model, min_samples=7)
+    if len(angles) < 12:
+        return None
+    a, b = model
+    angle = np.degrees(np.arctan2([1-a[1], 1-b[1]], [1+a[1], 1+b[1]]))
+    if spec.get("concave", False):
+        angle = 90 - angle[::-1]
+    cuts = angle[0] + (angle[1] - angle[0])*np.array([0.18, .82])
+    first = angles[positions < -spec["band"]*.42]
+    last = angles[positions > spec["band"]*.42]
+    if not len(first) or not len(last) or np.median(first) > cuts[0] or np.median(last) < cuts[1]:
+        return None
+    a = np.maximum.accumulate(angles)
+    return float(np.diff(np.interp(cuts, a, positions))[0])
+
+
+def reconstruction(v, baseline, faces, votes, score, h, pinned, keep_lines):
+    sample = mesh.geometry(v, faces)[:2]
+    proposal = baseline.copy()
+    chosen = np.zeros(len(v), bool)
+    specs, rows = [], []
+    groups = line_groups(votes, score, h)
+    for index, (_, group, normal) in enumerate(groups):
+        row = {"line": index+1, "votes": len(group), "confidence_median": float(np.median(score[group]))}
+        try:
+            spec = propose(votes, group, normal, h, index+1)
+            delta, model, fit = refine.ridge(baseline, faces, spec, pinned, v, sample=sample)
+            row.update(fit)
+            affected = mesh.norm(delta) > .035*h
+            if affected.sum() < 25 or np.count_nonzero(chosen & affected) > affected.sum()*.28:
+                raise ValueError("Insufficient or duplicate coverage")
+            candidate, folds = mesh.constrain_step(v, faces, proposal + 0.91*delta - v)
+            sample_faces = isolated(v, faces, spec)
+            before = width(baseline, sample_faces, spec, model)
+            after = width(candidate, sample_faces, spec, model)
+            row.update(width_before=before, width_after=after, fold_guard_pinned=folds,
+                       length=spec["run"][1]-spec["run"][0], concave=spec["concave"])
+            if before is None or after is None or after >= .93*before:
+                raise ValueError("Profile does not confirm sharpening")
+            row["status"] = "ACCEPTED"
+            proposal = candidate
+            chosen |= affected
+            specs.append(spec)
+        except ValueError as error:
+            row["status"] = str(error)
+        rows.append(row)
+        if len(specs) >= keep_lines:
+            break
+    return proposal, chosen, specs, rows
+
+
+def isolated(v, faces, spec):
+    center, _, _ = mesh.geometry(v, faces)
+    x, y, t = refine.frame(center, spec)
+    lo, hi = spec["region"]
+    keep = ((np.abs(t) < 1) & (x > lo[0]) & (x < hi[0]) & (y > lo[1]) & (y < hi[1]))
+    return faces[keep]
+
+
+def pinned_vertices(v, faces, source_faces, top, config):
+    protected = np.zeros(len(v), bool)
+    protected[top.unsafe] = True
+    for bounds in config.get("protect", {}).values():
+        protected |= mesh.inside(v, bounds)
+    if len(faces) != len(source_faces):
+        protected[np.unique(faces[len(source_faces):])] = True
+    a, b = top.edges.T
+    pinned = protected.copy()
+    pinned[a[protected[b]]] = True
+    pinned[b[protected[a]]] = True
+    return pinned
+
+
+def scan(path, args, weights, config):
+    output = args.output / path.stem
+    output.mkdir(parents=True, exist_ok=True)
+    start = perf_counter()
+    original, source_faces, _ = mesh.read_stl(path)
+    top = mesh.Topology(source_faces, len(original))
+    h = float(np.median(mesh.norm(original[top.edges[:, 0]] - original[top.edges[:, 1]])))
+    if h <= 0:
+        raise ValueError("No positive mesh spacing")
+    v, faces = mesh.close_tiny_hole(original, source_faces, top, h)
+    if len(v) != len(original):
+        top = mesh.Topology(faces, len(v))
+    topology = top.stats()
+    if any(topology[name] for name in ("boundary_edges", "nonmanifold_edges", "nonmanifold_vertices", "inconsistent_edges")):
+        raise ValueError(f"Unsafe mesh topology: {topology}")
+    volume = mesh.volume(v, faces)
+    if abs(volume) <= 1e-10 * float(np.ptp(v, axis=0).max())**3:
+        raise ValueError("Mesh has no measurable signed volume")
+    if volume < 0 and topology["components"] == 1:
+        faces = faces[:, ::-1].copy()
+        top = mesh.Topology(faces, len(v))
+        volume = -volume
+    pinned = pinned_vertices(v, faces, source_faces, top, config)
+    base, votes = measure(v, faces, top, h, pinned)
+    print(f"{path.name}: {len(votes)} local hypotheses", flush=True)
+    geometric = geometry_score(votes[:, 15:])
+    # The learned score is a prior over geometric hypotheses. It cannot move a vertex.
+    probability = predict(votes[:, 15:], weights)
+    learned = geometric * (0.35 + 0.65*probability)
+    names = [("Hybrid", learned)]
+    if args.compare:
+        names.insert(0, ("Geometry", geometric))
+    reference_contacts = mesh.intersections(v, faces, h)
+    variants = [("Original", original), ("A", base[:len(original)])]
+    summary = []
+    for name, confidence in names:
+        result, used, specs, lines = reconstruction(v, base, faces, votes, confidence, h, pinned, args.max_lines)
+        print(f"{path.name}, {name}: {len(specs)} reconstructed lines", flush=True)
+        a, b = top.edges.T
+        edge_mask = used.copy()
+        edge_mask[a[used[b]]] = True
+        edge_mask[b[used[a]]] = True
+        edge_mask |= pinned
+        roi = config.get("rois", {}).get("small_relief", {}).get("bounds")
+        relief = mesh.inside(v, roi) if roi else np.zeros(len(v), bool)
+        smooth = refine.fit_quadrics(result, faces, top, h, edge_mask, relief)
+        displacement = result + smooth - v
+        if args.max_displacement is not None:
+            scale = args.max_displacement / np.maximum(mesh.norm(displacement), 1e-20)
+            displacement *= np.minimum(1, scale)[:, None]
+        candidate, stopped = mesh.constrain_step(v, faces, displacement)
+        candidate, contacts, reverted = mesh.guard_intersections(v, candidate, faces, h, reference_contacts)
+        if not np.array_equal(candidate[pinned], v[pinned]):
+            raise ValueError("Protected vertices moved")
+        _, normals, area = mesh.geometry(candidate, faces)
+        if (area <= 0).any() or (mesh.dot(normals, mesh.geometry(v, faces)[1]) <= 0).any():
+            raise ValueError("Degenerate or reversed triangle")
+        filename = output / f"{path.stem}_{name.lower()}.stl"
+        if not contacts:
+            mesh.write_stl(filename, candidate, faces)
+            reloaded, triangles, _ = mesh.read_stl(filename)
+            if len(reloaded) != len(v) or mesh.Topology(triangles, len(reloaded)).stats() != topology:
+                raise ValueError("STL topology changed during export")
+        displacement = mesh.norm(candidate-v)
+        summary.append({"file": path.name, "method": name, "accepted_lines": len(specs),
+                        "length_of_accepted_lines": sum(spec["run"][1] - spec["run"][0] for spec in specs),
+                        "local_hypotheses": len(votes), "probability_above_half": int((probability >= .5).sum()),
+                        "median_edge": h, "protected_vertices": int(pinned.sum()),
+                        "displacement_p95": float(np.quantile(displacement, .95)),
+                        "displacement_max": float(displacement.max()),
+                        "volume_change_percent": 100*(mesh.volume(candidate, faces)/volume-1),
+                        "intersection_pairs": len(contacts), "fold_guard_pinned": stopped,
+                        "intersection_guard_pinned": reverted,
+                        "seconds": round(perf_counter()-start, 2), "peak_mib": mesh.peak_mib(),
+                        "output": filename.name if not contacts else "",
+                        "qa": "NONINCIDENT_TEST_PASS" if not contacts else "FAIL_INTERSECTIONS"})
+        if config.get("rois"):
+            summary[-1].update(mesh.roi_metrics(v, candidate, faces, config["rois"]))
+        variants.append((name, candidate[:len(original)]))
+        for spec in specs:
+            _, model, _ = refine.ridge(base, faces, spec, pinned, v)
+            row = lines[int(spec["name"].rsplit("_", 1)[-1])-1]
+            sample = isolated(v, faces, spec)
+            row["width_after_QA"] = width(candidate, sample, spec, model)
+        summary[-1]["confirmed_after_QA"] = sum(
+            row.get("width_after_QA") is not None and row["width_after_QA"] < .93*row["width_before"]
+            for row in lines
+        )
+        if lines:
+            mesh.write_csv(output / f"{name.lower()}_lines.csv", lines)
+        (output / f"{name.lower()}_regions.json").write_text(
+            json.dumps(specs, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        if name == "Hybrid" and specs and args.visualize:
+            closeups = line_cameras(specs[:3], h)
+            line_views(output / "line_closeups.png", source_faces, variants, closeups)
+    mesh.write_csv(output / "report.csv", summary)
+    if args.visualize:
+        cameras = config.get("cameras", mesh.default_cameras(original))
+        mesh.save_sheets(output, source_faces, variants, cameras)
+    return summary
+
+
+def line_cameras(specs, h):
+    result = []
+    for spec in specs:
+        axes = np.asarray(spec["axes"])
+        lo, hi = spec["run"]
+        center = axes.T @ np.array([spec["origin_x"][0], spec["origin_y"][0], (lo+hi)/2])
+        direction = mesh.unit(axes[0] * .94 + axes[1] * .76 + axes[2] * .12)
+        if abs(direction[2]) > .98:
+            direction = mesh.unit(direction + np.array([.22, 0, 0]))
+        result.append({"label": spec["name"] + ("  |  inner" if spec["concave"] else "  |  outer"),
+                       "center": center, "direction": direction,
+                       "span": max((hi-lo)*1.4, 32*h)})
+    return result
+
+
+def line_views(path, faces, variants, cameras):
+    from PIL import Image, ImageDraw, ImageFont
+
+    width, height = 390, 365
+    image = Image.new("RGB", (width*len(variants), (height+29)*len(cameras)+40), "#171c23")
+    pen = ImageDraw.Draw(image)
+    font = ImageFont.load_default(size=16)
+    for j, (title, vertices) in enumerate(variants):
+        pen.text((j*width+10, 10), title, fill="#dce7ef", font=font)
+        for i, camera in enumerate(cameras):
+            y = 40+i*(height+29)
+            image.paste(mesh.render(vertices, faces, camera, (width, height)), (j*width, y))
+            pen.text((j*width+10, y+height+4), camera["label"], fill="#dce7ef", font=font)
+    image.save(path)
+
+
+def align_saved(source, hybrid, config):
+    target = hybrid.parent / "aligned"
+    specs = json.loads((hybrid.parent / "hybrid_regions.json").read_text(encoding="utf-8"))
+    if not specs:
+        raise ValueError("No accepted creases to align")
+    cameras = line_cameras(specs[:2], specs[0]["residual_scale"] * .05)
+    refine.align_existing(source, hybrid, target, {"creases": specs, "cameras": [cameras[0], *cameras],
+                                                   "protect": config.get("protect", {})},
+                          names=("Original", "Hybrid", "Aligned"), suffix="_hybrid_aligned",
+                          profile_metric=width)
+
+
+def cli():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--input", type=Path)
+    p.add_argument("--output", type=Path, default=Path("results/hybrid"))
+    p.add_argument("--weights", type=Path, default=DEFAULT_WEIGHTS)
+    p.add_argument("--settings", type=Path)
+    p.add_argument("--train", action="store_true")
+    p.add_argument("--benchmark", action="store_true")
+    p.add_argument("--align-existing", type=Path, help="Align a previously exported hybrid STL to its detected creases")
+    p.add_argument("--compare", action="store_true")
+    p.add_argument("--visualize", action="store_true")
+    p.add_argument("--max-lines", type=int, default=8)
+    p.add_argument("--max-displacement", type=float, help="Global displacement cap in STL units")
+    args = p.parse_args()
+    if args.train:
+        train(args.output)
+        return 0
+    if args.benchmark:
+        with np.load(args.weights, allow_pickle=False) as weights:
+            benchmark(args.output, weights)
+        return 0
+    if not args.input or not args.input.exists() or args.max_lines < 1:
+        p.error("Specify an existing STL or directory and a positive --max-lines")
+    if args.max_displacement is not None and (not np.isfinite(args.max_displacement) or args.max_displacement <= 0):
+        p.error("--max-displacement must be positive")
+    config = json.loads(args.settings.read_text(encoding="utf-8")) if args.settings else {}
+    if args.align_existing:
+        if args.input.is_dir():
+            p.error("--align-existing requires one original STL")
+        align_saved(args.input, args.align_existing, config.get(args.input.name, {}))
+        return 0
+    files = (sorted(f for f in args.input.iterdir() if f.suffix.lower() == ".stl")
+             if args.input.is_dir() else [args.input])
+    if not files:
+        p.error("No STL files found")
+    args.output.mkdir(parents=True, exist_ok=True)
+    with np.load(args.weights, allow_pickle=False) as weights:
+        rows = []
+        for path in files:
+            try:
+                rows.extend(scan(path, args, weights, config.get(path.name, {})))
+            except (ValueError, OSError, np.linalg.LinAlgError) as error:
+                print(f"{path.name}: {error}", flush=True)
+                rows.append({"file": path.name, "qa": "FAILED", "error": str(error)})
+            mesh.write_csv(args.output / "batch_report.csv", rows)
+    return int(any(row["qa"].startswith("FAIL") for row in rows))
+
+
+if __name__ == "__main__":
+    raise SystemExit(cli())
