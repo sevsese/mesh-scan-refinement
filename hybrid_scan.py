@@ -135,14 +135,13 @@ def geometry_score(features):
                    * np.clip((features[:, 1] - 0.75)/0.21, 0, 1))
 
 
-def benchmark(output, weights, *, require_localized_turn=False, follow_curves=False):
+def benchmark(output, weights, **options):
     clean, noisy, f = mesh.synthetic_cube()
     edge_mask = (np.abs(clean) > .999).sum(axis=1) == 2
     endpoint_axes = np.abs(clean[edge_mask]) > .999
     rows = []
     variants = [("CAD", clean)]
-    for name, result, specs in benchmark_variants(noisy, f, weights, max_lines=14,
-                                                 require_localized_turn=require_localized_turn, follow_curves=follow_curves):
+    for name, result, specs in benchmark_variants(noisy, f, weights, max_lines=14, **options):
         variants.append((name, result))
         error = mesh.norm((result[edge_mask]-clean[edge_mask])*endpoint_axes)
         outside = np.maximum(np.abs(result)-1, 0)
@@ -158,7 +157,7 @@ def benchmark(output, weights, *, require_localized_turn=False, follow_curves=Fa
     ])
 
 
-def line_groups(votes, confidence, h):
+def line_groups(votes, confidence, h, *, seed_limit=370, group_limit=22, min_length=17):
     """Find contiguous, approximately linear runs with a stable pair of flank normals."""
     keep = confidence >= 0.20
     if keep.sum() < 15:
@@ -168,7 +167,7 @@ def line_groups(votes, confidence, h):
     weight = confidence[ids]
     tangent = mesh.unit(np.cross(first, second))
     rng = np.random.default_rng(64)
-    seeds = rng.choice(len(points), min(370, len(points)), replace=False, p=weight/weight.sum())
+    seeds = rng.choice(len(points), min(seed_limit, len(points)), replace=False, p=weight/weight.sum())
     proposals = []
     for seed in seeds:
         relative = points - points[seed]
@@ -198,7 +197,7 @@ def line_groups(votes, confidence, h):
         run, along = which[band][order], along[band][order]
         seams = np.r_[0, np.flatnonzero(np.diff(along) > 4.2*h)+1, len(along)]
         for a, b in zip(seams[:-1], seams[1:]):
-            if b-a < 15 or along[b-1] - along[a] < 17*h:
+            if b-a < 15 or along[b-1] - along[a] < min_length*h:
                 continue
             selected = run[a:b]
             score = (along[b-1] - along[a]) * np.sqrt(np.sum(weight[selected]))
@@ -211,9 +210,43 @@ def line_groups(votes, confidence, h):
             continue
         seen[group] = True
         result.append((score, group, n))
-        if len(result) == 22:
+        if len(result) == group_limit:
             break
     return result
+
+
+def groove_groups(votes, confidence, h):
+    """Reserve local candidate searches for concave sections across the part."""
+    point, first, second, flank_a, flank_b = np.split(votes[:, :15], 5, axis=1)
+    separation = (mesh.dot(flank_b-flank_a, first) > .5*h) & (mesh.dot(flank_a-flank_b, second) > .5*h)
+    original_ids = np.flatnonzero(separation & (confidence >= .20))
+    if len(original_ids) < 25:
+        return
+    points = point[original_ids]
+    _, _, axis = np.linalg.svd(points - points.mean(axis=0), full_matrices=False)
+    local = (points - points.min(axis=0)) @ axis.T
+    tile = 74*h
+    cells = np.floor(local/tile).astype(np.int32)
+    keys, counts = np.unique(cells, axis=0, return_counts=True)
+    windows = []
+    for key in keys[counts >= 24]:
+        lower, upper = key*tile - 10*h, (key+1)*tile + 10*h
+        region = original_ids[mesh.inside(local, (lower, upper))]
+        groups = line_groups(votes[region], confidence[region], h, seed_limit=88, group_limit=4, min_length=13)
+        windows.append([(weight, region[indices], normal) for weight, indices, normal in groups])
+    seen = np.zeros(len(votes), bool)
+    inspected = 0
+    # Take each window's strongest proposal before spending a second slot there.
+    for rank in range(4):
+        candidates = [window[rank] for window in windows if len(window) > rank]
+        for score, group, normal in sorted(candidates, key=lambda row: row[0], reverse=True):
+            if seen[group].mean() >= .42:
+                continue
+            seen[group] = True
+            yield score, group, normal
+            inspected += 1
+            if inspected == 56:
+                return
 
 
 class NonlinearRun(ValueError):
@@ -288,7 +321,7 @@ def adaptive_width(positions, angles, spec, model):
     return float(np.diff(np.interp(cuts, a, positions))[0])
 
 
-def source_turn_profile(points, normals, spec, model, h):
+def source_turn_profile(points, normals, spec, model, h, *, sections=3, detail=False):
     """Measure how much of the flank-to-flank turn is resolved within ±2 mesh spacings.
 
     Inputs are original face centers and normals from the candidate's region.
@@ -321,16 +354,23 @@ def source_turn_profile(points, normals, spec, model, h):
     negative = keep & (np.abs(position + 2.0) <= 0.5)
     positive = keep & (np.abs(position - 2.0) <= 0.5)
     fractions = []
-    bounds = np.linspace(-0.8, 0.8, 4)
+    bounds = np.linspace(-0.8, 0.8, sections+1)
+    sampled = []
     for lo, hi in zip(bounds[:-1], bounds[1:]):
         section = (t >= lo) & (t < hi)
         first, last = fraction[negative & section], fraction[positive & section]
         if min(len(first), len(last)) >= 5:
             ends = np.clip([np.median(first), np.median(last)], 0, 1)
             fractions.append(float(ends[1] - ends[0]))
-    return {"source_turn_sections": len(fractions),
-            "source_turn_fraction_min": min(fractions) if fractions else None,
-            "source_turn_fraction_median": float(np.median(fractions)) if fractions else None}
+            sampled.append(fractions[-1])
+        else:
+            sampled.append(-np.inf)
+    profile = {"source_turn_sections": len(fractions),
+               "source_turn_fraction_min": min(fractions) if fractions else None,
+               "source_turn_fraction_median": float(np.median(fractions)) if fractions else None}
+    if detail:
+        profile["sampled_turn"] = sampled
+    return profile
 
 
 def check_localized_turn(profile):
@@ -338,6 +378,29 @@ def check_localized_turn(profile):
         raise ValueError("Insufficient source profile support for a localized crease")
     if profile["source_turn_fraction_min"] < .80:
         raise ValueError("Source normal turn is too broad for a localized crease")
+
+
+def supported_interval(turns, run, h):
+    """Trim a candidate to its longest contiguous, strongly supported interval."""
+    cuts = np.linspace(-.8, .8, len(turns)+1)
+    boundaries = np.flatnonzero(np.diff(np.r_[False, np.asarray(turns) >= .80, False]))
+    spans = list(zip(boundaries[::2], boundaries[1::2]))
+    if not spans:
+        return None
+    left, right = max(spans, key=lambda span: span[1]-span[0])
+    lo, hi = run
+    length = (cuts[right]-cuts[left])*(hi-lo)/2
+    if right-left < 3 or length < 18*h:
+        return None
+    return (lo + (cuts[[left, right]]+1)*(hi-lo)/2).tolist()
+
+
+def check_straight_recovery(profile, fit, spec, h):
+    if (spec["concave"] or profile["source_turn_sections"] < 3 or profile["source_turn_fraction_min"] < .60
+            or profile["source_turn_fraction_median"] < .62
+            or spec["run"][1]-spec["run"][0] < 24*h
+            or max(fit["face_fit_mad"], fit["side_fit_mad"]) > .18*h):
+        raise ValueError("Straight recovery lacks consistent source and flank support")
 
 
 def curve_groups(votes, confidence, h, sample):
@@ -383,23 +446,43 @@ def curve_groups(votes, confidence, h, sample):
 
 
 def reconstruction(v, baseline, faces, votes, score, h, pinned, keep_lines, *,
-                   require_localized_turn=False, rounding_boxes=(), accepted_profiles=None, follow_curves=False):
+                   require_localized_turn=False, rounding_boxes=(), accepted_profiles=None, follow_curves=False,
+                   adaptive_curves=False, find_grooves=False):
     sample = mesh.geometry(v, faces)[:2]
     proposal = baseline.copy()
     chosen = np.zeros(len(v), bool)
     specs, rows = [], []
     straight = line_groups(votes, score, h)
-    groups = chain(straight, curve_groups(votes, score, h, sample)) if follow_curves else straight
-    for index, (_, group, normal) in enumerate(groups):
+    recoverable = []
+    straight_candidates = ((index, group, normal, "straight")
+                           for index, (_, group, normal) in enumerate(straight))
+    connected = curve_groups(votes, score, h, sample) if follow_curves else ()
+    connected_candidates = ((index, group, normal, "connected")
+                            for index, (_, group, normal) in enumerate(connected, len(straight)))
+    primary = (chain(connected_candidates, straight_candidates) if adaptive_curves
+               else chain(straight_candidates, connected_candidates))
+    recovery = ((index, group, normal, "straight_recovery") for index, group, normal in recoverable)
+    grooves = groove_groups(votes, score, h) if find_grooves else ()
+    grooves = ((index, group, normal, "groove_local")
+               for index, (_, group, normal) in enumerate(grooves, 2*len(straight)+22))
+    for index, group, normal, kind in chain(primary, recovery, grooves):
+        restore = kind == "straight_recovery"
+        groove = kind == "groove_local"
         row = {"line": index+1, "votes": len(group), "confidence_median": float(np.median(score[group]))}
         if follow_curves:
-            row["proposal_source"] = "straight" if index < len(straight) else "connected"
+            row["proposal_source"] = kind
         try:
             spec = propose(votes, group, normal, h, index+1)
+            if groove and not spec["concave"]:
+                raise ValueError("The local flanks do not confirm a groove")
             if rounding_boxes and refine.axis_hits_rounding(spec, rounding_boxes):
                 row["rounding_axis_blocked"] = True
                 raise ValueError("Crease axis intersects a preserve_rounding box")
-            delta, model, fit = refine.ridge(baseline, faces, spec, pinned, v, sample=sample)
+            fixed = pinned
+            if (restore or groove) and chosen.any():
+                fixed = pinned.copy()
+                fixed[faces[np.any(chosen[faces], axis=1)]] = True
+            delta, model, fit = refine.ridge(baseline, faces, spec, fixed, v, sample=sample)
             row.update(fit)
             affected = mesh.norm(delta) > .035*h
             if affected.sum() < 25 or np.count_nonzero(chosen & affected) > affected.sum()*.28:
@@ -408,14 +491,41 @@ def reconstruction(v, baseline, faces, votes, score, h, pinned, keep_lines, *,
             if require_localized_turn or follow_curves:
                 turn = source_turn_profile(sample[0][region], sample[1][region], spec, model, h)
                 row.update(turn)
-                check_localized_turn(turn)
-            candidate, folds = mesh.constrain_step(v, faces, proposal + 0.91*delta - v)
+                if restore:
+                    check_straight_recovery(turn, fit, spec, h)
+                else:
+                    try:
+                        check_localized_turn(turn)
+                    except ValueError:
+                        if adaptive_curves and kind == "straight":
+                            recoverable.append((len(straight)+22+index, group, normal))
+                        if not adaptive_curves or kind not in ("connected", "groove_local"):
+                            raise
+                        detail = source_turn_profile(sample[0][region], sample[1][region], spec, model, h,
+                                                     sections=6, detail=True)
+                        interval = supported_interval(detail["sampled_turn"], spec["run"], h)
+                        if interval is None:
+                            raise
+                        spec["run"] = interval
+                        if rounding_boxes and refine.axis_hits_rounding(spec, rounding_boxes):
+                            raise ValueError("Trimmed curve intersects a preserve_rounding box")
+                        delta, model, fit = refine.ridge(baseline, faces, spec, fixed, v, sample=sample)
+                        affected = mesh.norm(delta) > .035*h
+                        if affected.sum() < 25 or np.count_nonzero(chosen & affected) > affected.sum()*.28:
+                            raise ValueError("Insufficient or duplicate trimmed curve coverage")
+                        region = in_region(sample[0], spec)
+                        refined = source_turn_profile(sample[0][region], sample[1][region], spec, model, h)
+                        check_localized_turn(refined)
+                        row.update(fit, **refined, proposal_source="groove_trimmed" if groove else "connected_trimmed")
+            strength = .67 if restore else .91
+            candidate, folds = mesh.constrain_step(v, faces, proposal + strength*delta - v)
             sample_faces = faces[region]
             before = width(baseline, sample_faces, spec, model)
             after = width(candidate, sample_faces, spec, model)
             row.update(width_before=before, width_after=after, fold_guard_pinned=folds,
                        length=spec["run"][1]-spec["run"][0], concave=spec["concave"])
-            if before is None or after is None or after >= .93*before:
+            required_gain = .80 if restore else .93
+            if before is None or after is None or after >= required_gain*before:
                 raise ValueError("Profile does not confirm sharpening")
             row["status"] = "ACCEPTED"
             proposal = candidate
@@ -461,7 +571,7 @@ def pinned_vertices(v, faces, source_faces, top, config):
 
 def reconstructed_variants(v, faces, top, h, pinned, base, votes, weights, *, compare,
                            max_lines, relief, max_displacement=None, require_localized_turn=False, rounding_boxes=(),
-                           follow_curves=False):
+                           follow_curves=False, adaptive_curves=False, find_grooves=False):
     features = votes[:, 15:]
     geometric = geometry_score(features)
     probability = predict(features, weights)
@@ -479,7 +589,8 @@ def reconstructed_variants(v, faces, top, h, pinned, base, votes, weights, *, co
         result, used, specs, lines = reconstruction(v, base, faces, votes, confidence, h, fixed_for_sharpening,
                                                    max_lines, require_localized_turn=require_localized_turn,
                                                    rounding_boxes=rounding_boxes, accepted_profiles=profiles,
-                                                   follow_curves=follow_curves)
+                                                   follow_curves=follow_curves, adaptive_curves=adaptive_curves,
+                                                   find_grooves=find_grooves)
         edge_mask = fixed_for_sharpening | used
         edge_mask[a[used[b]]] = True
         edge_mask[b[used[a]]] = True
@@ -517,7 +628,7 @@ def reconstructed_variants(v, faces, top, h, pinned, base, votes, weights, *, co
 
 
 def benchmark_variants(vertices, faces, weights, *, max_lines=8, require_localized_turn=False, config=None,
-                       follow_curves=False):
+                       follow_curves=False, adaptive_curves=False, find_grooves=False):
     """Yield (method, vertices, accepted crease specs) for an oriented synthetic mesh.
 
     Vertex correspondence is preserved. Original and A have no detected creases.
@@ -539,7 +650,7 @@ def benchmark_variants(vertices, faces, weights, *, max_lines=8, require_localiz
     for name, candidate, specs, _, stats in reconstructed_variants(
         vertices, faces, top, h, pinned, base, votes, weights, compare=True, max_lines=max_lines,
         relief=relief, require_localized_turn=require_localized_turn, rounding_boxes=refine.rounding_bounds(config),
-        follow_curves=follow_curves,
+        follow_curves=follow_curves, adaptive_curves=adaptive_curves, find_grooves=find_grooves,
     ):
         if stats["intersection_pairs"]:
             raise ValueError(f"{name} benchmark mesh has nonincident intersections")
@@ -549,6 +660,8 @@ def benchmark_variants(vertices, faces, weights, *, max_lines=8, require_localiz
 def scan(path, args, weights, config):
     rounding_boxes = refine.rounding_bounds(config)
     follow_curves = getattr(args, "follow_curves", False)
+    adaptive_curves = getattr(args, "adaptive_curves", False)
+    find_grooves = getattr(args, "find_grooves", False)
     require_localized_turn = getattr(args, "require_localized_turn", False) or follow_curves
     output = args.output / path.stem
     output.mkdir(parents=True, exist_ok=True)
@@ -572,6 +685,7 @@ def scan(path, args, weights, config):
         v, faces, top, h, pinned, base, votes, weights, compare=args.compare,
         max_lines=args.max_lines, relief=relief, max_displacement=args.max_displacement,
         require_localized_turn=require_localized_turn, rounding_boxes=rounding_boxes, follow_curves=follow_curves,
+        adaptive_curves=adaptive_curves, find_grooves=find_grooves,
     ):
         print(f"{path.name}, {name}: {len(specs)} reconstructed lines", flush=True)
         filename = output / f"{path.stem}_{name.lower()}.stl"
@@ -584,6 +698,8 @@ def scan(path, args, weights, config):
                         "local_hypotheses": len(votes), "probability_above_half": stats["probability_above_half"],
                         "median_edge": h, "protected_vertices": int(pinned.sum()), "repaired_holes": repaired_holes,
                         "require_localized_turn": require_localized_turn, "follow_curves": follow_curves,
+                        "adaptive_curves": adaptive_curves,
+                        "find_grooves": find_grooves,
                         "rounding_vertices": stats["rounding_vertices"],
                         "rounding_capped_vertices": stats["rounding_capped_vertices"],
                         "rounding_reverted_vertices": stats["rounding_reverted_vertices"],
@@ -625,7 +741,7 @@ def scan(path, args, weights, config):
     return summary
 
 
-def benchmark_profiles(output, weights, *, require_localized_turn=False, follow_curves=False):
+def benchmark_profiles(output, weights, **options):
     from benchmark_profiles import profile_cases
 
     output.mkdir(parents=True, exist_ok=True)
@@ -639,8 +755,7 @@ def benchmark_profiles(output, weights, *, require_localized_turn=False, follow_
     rows = []
     for case in profile_cases():
         variants = [("CAD", case.clean)]
-        for name, result, specs in benchmark_variants(case.observed, case.faces, weights,
-                                                     require_localized_turn=require_localized_turn, follow_curves=follow_curves):
+        for name, result, specs in benchmark_variants(case.observed, case.faces, weights, **options):
             rows.append({"case": case.name, "method": name, "accepted_lines": len(specs),
                          **case.metrics(result, specs)})
             variants.append((name, result))
@@ -648,7 +763,7 @@ def benchmark_profiles(output, weights, *, require_localized_turn=False, follow_
     mesh.write_csv(output / "profile_reconstruction.csv", rows)
 
 
-def benchmark_ring(output, weights, *, require_localized_turn=False, follow_curves=False):
+def benchmark_ring(output, weights, **options):
     from benchmark_ring import marked_variant, ring_case, SEAT
 
     case = ring_case()
@@ -656,7 +771,7 @@ def benchmark_ring(output, weights, *, require_localized_turn=False, follow_curv
     variants = [("CAD", case.clean)]
     for name, vertices, specs in benchmark_variants(
         case.observed, case.faces, weights, config={"protect": {"seat": SEAT}},
-        require_localized_turn=require_localized_turn, follow_curves=follow_curves,
+        **options,
     ):
         rows.append({"method": name, "accepted_lines": len(specs), **case.metrics(vertices)})
         variants.append((name, vertices))
@@ -766,12 +881,20 @@ def cli():
                    help="Require concentrated normal turn in three sections of the original scan before sharpening")
     p.add_argument("--follow-curves", action="store_true",
                    help="Try connected segments on curved creases after straight candidates; requires localized turn")
+    p.add_argument("--adaptive-curves", action="store_true",
+                   help="Trim connected proposals to supported spans and recover supported straight lines after --follow-curves")
+    p.add_argument("--find-grooves", action="store_true",
+                   help="Search locally across the STL for more strictly supported concave lines")
     p.add_argument("--visualize", action="store_true")
     p.add_argument("--max-lines", type=int, default=8)
     p.add_argument("--max-displacement", type=float, help="Global displacement cap in STL units")
     p.add_argument("--max-hole-count", type=int,
                    help="Small boundary loops to repair together (default 1; align-existing uses the saved setting)")
     args = p.parse_args()
+    if args.adaptive_curves and not args.follow_curves:
+        p.error("--adaptive-curves requires --follow-curves")
+    if args.find_grooves and not args.adaptive_curves:
+        p.error("--find-grooves requires --adaptive-curves")
     if args.max_hole_count is not None and args.max_hole_count < 0:
         p.error("--max-hole-count must be nonnegative")
     if args.train:
@@ -779,7 +902,8 @@ def cli():
         return 0
     if args.benchmark:
         with np.load(args.weights, allow_pickle=False) as weights:
-            options = {"require_localized_turn": args.require_localized_turn, "follow_curves": args.follow_curves}
+            options = {"require_localized_turn": args.require_localized_turn, "follow_curves": args.follow_curves,
+                       "adaptive_curves": args.adaptive_curves, "find_grooves": args.find_grooves}
             benchmark(args.output, weights, **options)
             benchmark_profiles(args.output, weights, **options)
             benchmark_ring(args.output, weights, **options)

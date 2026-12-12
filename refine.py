@@ -404,9 +404,20 @@ def interior_edge_points(vertices, edge, fraction):
     return edge, fraction, middle
 
 
+def local_crossing_edges(vertices, faces, eligible, distance, h):
+    """Return the same sorted edge representatives without rebuilding whole-mesh topology."""
+    neighborhood = faces[np.count_nonzero(eligible[faces], axis=1) >= 2]
+    first, second = neighborhood.ravel(), neighborhood[:, mesh.CORNER].ravel()
+    keep = eligible[first] & eligible[second] & (distance[first]*distance[second] < 0)
+    first, second = first[keep], second[keep]
+    keys = np.minimum(first, second).astype(np.uint64) << 32 | np.maximum(first, second).astype(np.uint64)
+    indices = np.unique(keys, return_index=True)[1]
+    edges = np.column_stack((first[indices], second[indices]))
+    return edges[mesh.norm(vertices[edges[:, 0]] - vertices[edges[:, 1]]) < 3.0*h]
+
+
 def split_crease(vertices, faces, spec, model, h, protected_bounds=(), rounding_boxes=(), *, cap=None):
     """Insert shared vertices where the fitted crease crosses existing edges."""
-    topology = mesh.Topology(faces, len(vertices))
     x, y, t = frame(vertices, spec)
     s = np.sqrt(0.5)
     sign = spec.get("side_sign", 1)
@@ -414,11 +425,16 @@ def split_crease(vertices, faces, spec, model, h, protected_bounds=(), rounding_
     a, b = model
     low, high = spec["region"]
     eligible = ((np.abs(t) < 0.87) & (x > low[0]) & (x < high[0]) & (y > low[1]) & (y < high[1]))
-    exclude_protected_edges(vertices, topology, eligible, protected_bounds)
+    if protected_bounds:
+        protected = np.zeros(len(vertices), dtype=bool)
+        for bounds in protected_bounds:
+            protected |= mesh.inside(vertices, bounds)
+        eligible[protected] = False
+        eligible[faces[np.any(protected[faces], axis=1)]] = False
     ids = np.flatnonzero(eligible)
     distance = np.full(len(vertices), np.nan)
     distance[ids] = crossing(u[ids], t[ids], a, b)
-    edge = crossing_edges(vertices, topology, eligible, distance, h)
+    edge = local_crossing_edges(vertices, faces, eligible, distance, h)
     if not len(edge):
         return vertices, faces, 0
     first, second = edge.T

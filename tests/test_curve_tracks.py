@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import numpy as np
 
+from benchmark_profiles import profile_cases
 import compare_scans
 import curve_tracks
 import curved_benchmark as benchmark
@@ -17,6 +18,46 @@ import refine
 
 
 class CurveTrackTest(unittest.TestCase):
+    def test_local_crossing_edges_match_whole_mesh_topology(self):
+        _, vertices, faces = mesh.synthetic_cube()
+        h = .045
+        distance = vertices[:, 0] - .19
+        eligible = np.abs(vertices[:, 1] - .43) < .28
+        topology = mesh.Topology(faces, len(vertices))
+        expected = refine.crossing_edges(vertices, topology, eligible, distance, h)
+        actual = refine.local_crossing_edges(vertices, faces, eligible, distance, h)
+        self.assertGreater(len(expected), 0)
+        np.testing.assert_array_equal(actual, expected)
+
+    def test_local_groove_search_separates_concave_votes_from_convex_votes(self):
+        z = np.arange(92, dtype=np.float32)
+        concave = np.column_stack((np.zeros_like(z), np.zeros_like(z), z))
+        convex = concave + [25., 0., 0.]
+        points = np.vstack((concave, convex))
+        normal_a = np.tile([1., 0., 0.], (len(points), 1))
+        normal_b = np.tile([0., 1., 0.], (len(points), 1))
+        direction = np.r_[np.ones(len(z)), -np.ones(len(z))][:, None]
+        votes = np.column_stack((points, normal_a, normal_b,
+                                 points + direction*[0., 2., 0.], points + direction*[2., 0., 0.]))
+        groups = list(hybrid_scan.groove_groups(votes, np.ones(len(votes)), 1.))
+        self.assertTrue(groups)
+        self.assertTrue(all((ids < len(z)).all() for _, ids, _ in groups))
+
+    def test_adaptive_curve_uses_only_contiguous_supported_sections(self):
+        kept = hybrid_scan.supported_interval([.70, .83, .86, .91, .70, .84], [0., 60.], 1.)
+        np.testing.assert_allclose(kept, [14., 38.])
+        self.assertIsNone(hybrid_scan.supported_interval([.85, .67, .90, .70, .88, .92], [0., 60.], 1.))
+        self.assertIsNone(hybrid_scan.supported_interval([.70, .83, .86, .91, .70, .84], [0., 30.], 1.))
+
+    def test_adaptive_recovery_does_not_sharpen_rounded_control(self):
+        case = next(case for case in profile_cases() if case.name == "rounded_control")
+        with np.load(hybrid_scan.DEFAULT_WEIGHTS) as weights:
+            variants = hybrid_scan.benchmark_variants(
+                case.observed, case.faces, weights, follow_curves=True, adaptive_curves=True,
+            )
+            result, specs = next((v, s) for name, v, s in variants if name == "Hybrid")
+        self.assertEqual(case.metrics(result, specs)["smooth_false_lines"], 0)
+
     def test_graph_keeps_separate_lines_and_skips_overcrowded_cells(self):
         run = np.arange(40, dtype=np.float32)
         first = np.column_stack((np.zeros_like(run), np.zeros_like(run), run))
