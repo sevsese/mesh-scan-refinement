@@ -9,6 +9,7 @@
     "protect": {
       "mounting_pin_and_flange": [[-9.0, -9.0, -23.0], [5.0, 14.0, -15.8]]
     },
+    "preserve_rounding": {},
     "rois": {
       "armor_smooth": {"bounds": [[2.5, 7.6, 10.45], [4.65, 9.17, 11.9]], "surface": true},
       "panel_flat": {"bounds": [[0.7, 3.14, -11.45], [1.15, 3.63, -10.72]], "surface": true},

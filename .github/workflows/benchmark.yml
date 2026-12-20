@@ -18,5 +18,64 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install -r requirements.txt
+      - run: python -m unittest discover -s tests
       - run: python hybrid_scan.py --benchmark
+      - run: python hybrid_scan.py --benchmark --require-localized-turn --output results/localized
+      - run: python sensitivity_benchmark.py
+      - run: python sensitivity_benchmark.py --require-localized-turn
+      - run: python curved_benchmark.py --require-localized-turn --output results/curves-strict
+      - run: python curved_benchmark.py --follow-curves --visualize --output results/curves-follow
+      - run: python pose_benchmark.py --output results/pose
       - run: python refine.py --benchmark --output results/refined
+      - name: Save CAD comparisons
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cad-benchmark
+          path: |
+            results/hybrid/*.csv
+            results/hybrid/*.png
+            results/localized/*.csv
+            results/localized/*.png
+            results/sensitivity*.csv
+            results/curves-strict/*.csv
+            results/curves-follow/*.csv
+            results/curves-follow/*.png
+            results/pose/*.csv
+            results/refined/*.csv
+          if-no-files-found: error
+
+  mesh-audit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.12'
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libcgal-dev
+      - run: cmake -S tools/mesh-audit -B build/mesh-audit -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build/mesh-audit
+      - run: ctest --test-dir build/mesh-audit --output-on-failure
+      - run: python -m pip install -r requirements.txt
+      - name: Audit the reloaded Hybrid STL with CGAL
+        run: |
+          python -c "from pathlib import Path; import reconstruct as m; _, v, f = m.synthetic_cube(); m.write_stl(Path('build/noisy_cube.stl'), v, f)"
+          python hybrid_scan.py --input build/noisy_cube.stl --output build/export
+          build/mesh-audit/mesh-audit --require-closed build/export/noisy_cube/noisy_cube_hybrid.stl
+      - name: Audit the marked circular crease before and after splitting
+        run: |
+          python benchmark_ring.py --output build/ring-input
+          python refine.py --input build/ring-input/ring.stl --settings build/ring-input/refine_settings.json --baseline-settings build/ring-input/settings.json --output build/ring-c
+          python refine.py --input build/ring-input/ring.stl --settings build/ring-input/refine_settings.json --baseline-settings build/ring-input/settings.json --align-existing build/ring-c/ring_C.stl --output build/ring-d
+          build/mesh-audit/mesh-audit --require-closed build/ring-c/ring_C.stl
+          build/mesh-audit/mesh-audit --require-closed build/ring-d/ring_D.stl
+      - name: Save the audited ring example
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ring-example
+          path: |
+            build/ring-input/
+            build/ring-c/
+            build/ring-d/
+          if-no-files-found: error
