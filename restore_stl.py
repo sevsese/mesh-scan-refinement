@@ -1,4 +1,4 @@
-"""Fuse neural depth corrections into an STL without changing its connectivity."""
+"""Restore STL with the depth network (v2) or the surface graph network (v3)."""
 import argparse
 import csv
 import json
@@ -106,6 +106,20 @@ def refine_curves(args, neural_path):
 
 
 def restore(args):
+    if args.model == "v3":
+        from mesh3d import infer
+
+        path = args.output / (args.input.stem + "_v3.stl")
+        options = SimpleNamespace(**vars(args))
+        options.output = path
+        infer.restore(options, args.device, loaded=args.loaded)
+        if args.curve_checkout is not None:
+            try:
+                return refine_curves(args, path)
+            except subprocess.CalledProcessError as exc:
+                raise ValueError(f"Hybrid failed. Check mesh topology. Neural output retained at {path}") from exc
+        return path
+
     if args.views <= 0:
         raise ValueError("views must be positive")
     net = load_model(args.weights, args.device)
@@ -162,6 +176,8 @@ def restore_batch(args):
         params.input, params.output = source, case
         target = output / "improved" / relative
         try:
+            if args.model == "v3" and target.exists():
+                raise ValueError(f"Output already exists: {target}")
             result = restore(params)
             target.parent.mkdir(exist_ok=True, parents=True)
             shutil.copyfile(result, target)
@@ -177,13 +193,20 @@ def restore_batch(args):
     return all(row[1] == "ok" for row in rows)
 
 
-if __name__ == "__main__":
+def main(argv=None):
+    root = Path(__file__).resolve().parent
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--input", type=Path, required=True)
-    cli.add_argument("--settings", type=Path, default=Path("settings.json"))
-    cli.add_argument("--weights", type=Path, default=Path(__file__).resolve().parent / "weights/neural_v2.pt")
-    cli.add_argument("--output", type=Path, default=Path("results/neural/restored"))
-    cli.add_argument("--views", type=int, default=20)
+    cli.add_argument("--model", choices=["v2", "v3"], default="v2")
+    cli.add_argument("--settings", type=Path)
+    cli.add_argument("--weights", type=Path)
+    cli.add_argument("--output", type=Path, help="Destination directory")
+    v3 = cli.add_argument_group("MeshRestore3D (--model v3)")
+    v3.add_argument("--strength", type=float, help="Neural correction strength from 0 to 1 (default 0.8)")
+    v3.add_argument("--max-move", type=float, help="Neural displacement cap in STL units")
+    v3.add_argument("--patch-size", type=int, help="Vertices per graph patch (default from checkpoint)")
+    v3.add_argument("--threads", type=int, help="PyTorch CPU threads (default 4)")
+    cli.add_argument("--views", type=int)
     cli.add_argument("--pitch", type=float)
     cli.add_argument("--consensus-3d", action="store_true")
     curves = cli.add_mutually_exclusive_group()
@@ -191,9 +214,48 @@ if __name__ == "__main__":
     curves.add_argument("--curve-checkout", type=Path)
     cli.add_argument("--curve-limit", type=int, default=64)
     cli.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-    args = cli.parse_args()
+    args = cli.parse_args(argv)
+    if args.settings is None:
+        args.settings = Path("settings.json") if Path("settings.json").is_file() else root / "settings.json"
+    if args.model == "v3":
+        from mesh3d import engine
+        from mesh3d.demo import DEMO_WEIGHTS
+
+        if args.views is not None or args.pitch is not None or args.consensus_3d:
+            cli.error("--views, --pitch and --consensus-3d apply only to v2")
+        if args.threads is not None and args.threads < 1:
+            cli.error("--threads must be positive")
+        if args.patch_size is not None and args.patch_size < 64:
+            cli.error("--patch-size must be at least 64")
+        if args.device.startswith("cuda") and not torch.cuda.is_available():
+            cli.error("CUDA unavailable. Check your PyTorch build or use --device cpu.")
+        args.strength = .8 if args.strength is None else args.strength
+        args.weights = args.weights or Path("runs/v3/best.pt")
+        args.output = args.output or Path("results/mesh3d/restored")
+        if args.weights.resolve() == DEMO_WEIGHTS:
+            print("WARNING: demo weights trained only on procedural surfaces.", flush=True)
+        torch.set_num_threads(args.threads or 4)
+        try:
+            args.loaded = engine.load(args.weights, args.device)
+        except (OSError, ValueError) as exc:
+            cli.error(str(exc))
+    else:
+        if any(x is not None for x in (args.strength, args.max_move, args.patch_size, args.threads)):
+            cli.error("--strength, --max-move, --patch-size and --threads require --model v3")
+        args.views = 20 if args.views is None else args.views
+        args.weights = args.weights or root / "weights/neural_v2.pt"
+        args.output = args.output or Path("results/neural/restored")
     if args.with_curves:
         args.curve_checkout = Path(__file__).resolve().parent
-    if args.input.is_dir():
-        sys.exit(0 if restore_batch(args) else 1)
-    restore(args)
+    try:
+        if args.input.is_dir():
+            return 0 if restore_batch(args) else 1
+        result = restore(args)
+    except (OSError, ValueError) as exc:
+        cli.error(str(exc))
+    print("Result:", result)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

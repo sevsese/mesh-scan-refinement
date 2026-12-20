@@ -16,3 +16,11 @@ __pycache__/
 .env.*
 Thumbs.db
 .DS_Store
+
+# MeshRestore3D datasets and training outputs
+/.venv-v3/
+/cache/
+/cache_demo/
+/demo_clean/
+/runs/
+/metrics.csv
