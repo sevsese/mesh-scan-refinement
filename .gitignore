@@ -2,6 +2,7 @@
 /модели/
 /models/
 /results/
+/.codegraph/
 *.stl
 *.ply
 *.obj
